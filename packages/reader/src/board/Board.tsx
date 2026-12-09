@@ -13,12 +13,11 @@
  *   of selected notes, and a picture of the part of the page the selection covers.
  * - Saves board.excalidraw (Excalidraw's own format) a moment after each change.
  */
-import { CaptureUpdateAction, convertToExcalidrawElements, Excalidraw, getCommonBounds, getSceneVersion, newElementWith, serializeAsJSON } from '@excalidraw/excalidraw';
+import { CaptureUpdateAction, convertToExcalidrawElements, Excalidraw, getCommonBounds, newElementWith, serializeAsJSON } from '@excalidraw/excalidraw';
 import type { ExcalidrawElementSkeleton } from '@excalidraw/excalidraw/data/transform';
 import type { ExcalidrawElement, FileId } from '@excalidraw/excalidraw/element/types';
 import type { AppState, BinaryFileData, BinaryFiles, DataURL, ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
 import {
-  BOARD_PAGE_FILE_PREFIX,
   ConflictError,
   makeAnnotation,
   makeBody,
@@ -33,6 +32,7 @@ import {
 } from '@paper-reader/core';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { askStream, renamePaper, type BoardStore } from '../api.js';
+import { liveSceneSignature, mergeBoardFiles, userFiles } from './board-files.js';
 import { PAGE_GAP, pageFileId, type PageSize, type PaperPdf } from './pages.js';
 import { cardData, Cards } from './Cards.js';
 import { Links, type LinksHandle } from './Links.js';
@@ -406,12 +406,11 @@ export function Board(props: BoardProps) {
   }, []);
 
   const etag = useRef(props.initialEtag);
-  const saved = useRef({ version: getSceneVersion(initial.elements), files: Object.keys(initial.files).length });
+  const knownFiles = useRef<BinaryFiles>(userFiles(initial.files) as BinaryFiles);
+  const saved = useRef(liveSceneSignature(initial.elements, knownFiles.current));
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saving = useRef<Promise<void> | null>(null);
   const selRef = useRef(0);
-
-  const userFiles = (files: BinaryFiles) => Object.fromEntries(Object.entries(files).filter(([id]) => !id.startsWith(BOARD_PAGE_FILE_PREFIX)));
 
   const save = useCallback(async (): Promise<void> => {
     saveTimer.current = null;
@@ -422,20 +421,26 @@ export function Board(props: BoardProps) {
     }
     const run = async (): Promise<void> => {
       const elements = api.getSceneElements();
-      const files = userFiles(api.getFiles());
+      const files = mergeBoardFiles(knownFiles.current, api.getFiles()) as BinaryFiles;
+      knownFiles.current = files;
       const board = JSON.parse(serializeAsJSON(elements, api.getAppState(), files, 'local')) as BoardDoc;
       board.source = 'paper-reader';
       try {
         const res = await boardStore.save(slug, board, etag.current);
         etag.current = res.etag;
-        saved.current = { version: getSceneVersion(elements), files: Object.keys(files).length };
+        saved.current = liveSceneSignature(elements, files);
         setStatus({ text: 'Saved', kind: 'info' });
         emit('saved', { slug, board: true });
       } catch (err) {
         if (err instanceof ConflictError) {
-          // saved elsewhere (another tab?): keep the newest copy of every element and save again
+          // saved elsewhere (another tab?): keep the newest copy of every element and every user file, then save again
           const remote = await boardStore.load(slug);
           etag.current = remote.etag;
+          const remoteFiles = userFiles((remote.board?.files ?? {}) as BinaryFiles) as BinaryFiles;
+          knownFiles.current = mergeBoardFiles(remoteFiles, knownFiles.current, api.getFiles()) as BinaryFiles;
+          const have = api.getFiles();
+          const missing = Object.values(remoteFiles).filter((f) => !have[f.id]);
+          if (missing.length) api.addFiles(missing);
           const merged = mergeElements(api.getSceneElementsIncludingDeleted(), (remote.board?.elements ?? []) as El[]);
           api.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER });
           return run();
@@ -507,6 +512,9 @@ export function Board(props: BoardProps) {
   useEffect(() => {
     if (!api) return;
     props.onApi?.(api);
+    const have = api.getFiles();
+    const missingSavedFiles = Object.values(knownFiles.current).filter((f) => !have[f.id]);
+    if (missingSavedFiles.length) api.addFiles(missingSavedFiles);
     if (!readonly) upgradeBoard(api, notes.doc);
     refreshMissing(api.getSceneElements());
     void loadPageImages().then(() => emit('ready', { slug, title, pages: pdf.pageCount, mode: 'board' }));
@@ -525,9 +533,11 @@ export function Board(props: BoardProps) {
       refreshMissing(els);
       if (readonly) return;
       trackCards.current(els);
-      const version = getSceneVersion(els);
-      const nFiles = Object.keys(userFiles(files)).length;
-      if (version !== saved.current.version || nFiles !== saved.current.files) scheduleSave();
+      const currentFiles = userFiles(files) as BinaryFiles;
+      if (Object.keys(currentFiles).length) {
+        knownFiles.current = mergeBoardFiles(knownFiles.current, currentFiles) as BinaryFiles;
+      }
+      if (liveSceneSignature(els, knownFiles.current) !== saved.current) scheduleSave();
     },
     [readonly, refreshMissing, scheduleSave],
   );
