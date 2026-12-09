@@ -62,6 +62,17 @@ export async function renamePaper(base: string, slug: string, title: string): Pr
   return body.title;
 }
 
+/** Records active reading time (in seconds) for a paper on the server. */
+export async function reportReadingTime(base: string, slug: string, seconds: number, keepalive = false): Promise<void> {
+  const res = await fetch(join(base, `/api/papers/${encodeURIComponent(slug)}/reading-time`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seconds }),
+    keepalive,
+  });
+  if (!res.ok) throw new Error(`could not record reading time (${res.status})`);
+}
+
 export async function askStream(base: string, req: AskRequest, onEvent: (e: AskEvent) => void, signal?: AbortSignal): Promise<void> {
   let res: Response;
   try {

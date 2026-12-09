@@ -60,6 +60,7 @@ paper-reader { height: 100%; }
 .papers .t:focus-visible::after { outline: 2px solid var(--interact); outline-offset: -2px; border-radius: 6px; }
 .papers .m { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; font-size: 14px; color: var(--ink-2); }
 .papers .m .venue { color: var(--ink); font-weight: 500; }
+.papers .m .read-time { font-variant-numeric: tabular-nums; }
 .papers .m .src { position: relative; z-index: 1; color: inherit; text-decoration: underline; text-decoration-color: var(--hairline); text-underline-offset: 3px; }
 .papers .m .src:hover { color: var(--interact); text-decoration-color: currentColor; }
 .papers .edit {

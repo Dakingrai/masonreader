@@ -65,10 +65,23 @@ export class Library {
   readonly root: string;
   /** Looks a paper up on arXiv (the real one by default; tests pass a stand-in, or null for none). */
   private arxiv: ((id: string) => Promise<ArxivListing | null>) | undefined;
+  /** Serialises meta.json read-modify-write operations per paper so concurrent updates do not clobber each other. */
+  private metaLocks = new Map<string, Promise<unknown>>();
 
   constructor(root: string, opts: { arxiv?: ((id: string) => Promise<ArxivListing | null>) | null } = {}) {
     this.root = resolve(root);
     this.arxiv = opts.arxiv === null ? async () => null : opts.arxiv;
+  }
+
+  private async withMetaLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.metaLocks.get(slug) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    this.metaLocks.set(slug, run);
+    try {
+      return await run;
+    } finally {
+      if (this.metaLocks.get(slug) === run) this.metaLocks.delete(slug);
+    }
   }
 
   /** What the PDF and its link tell about a paper. */
@@ -147,9 +160,36 @@ export class Library {
   }
 
   private async readDetailsOf(meta: PaperMeta): Promise<PaperMeta> {
-    const next = mergeDetails(meta, await this.detailsOf(await readFile(this.pdfPath(meta.slug)), meta.sourceUrl));
-    await writeAtomic(join(this.dir(meta.slug), 'meta.json'), JSON.stringify(next, null, 2) + '\n');
-    return next;
+    const found = await this.detailsOf(await readFile(this.pdfPath(meta.slug)), meta.sourceUrl);
+    return this.withMetaLock(meta.slug, async () => {
+      const latest = (await this.meta(meta.slug)) ?? meta;
+      const next = mergeDetails(latest, found);
+      await writeAtomic(join(this.dir(meta.slug), 'meta.json'), JSON.stringify(next, null, 2) + '\n');
+      return next;
+    });
+  }
+
+  /**
+   * Adds active reading time (in seconds) to a paper's meta.json and updates lastReadAt.
+   * Uses additive deltas so multiple tabs or flushes never overwrite each other.
+   */
+  async addReadingTime(slug: string, seconds: number, at = new Date()): Promise<PaperMeta> {
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0 || seconds > 86_400) {
+      throw new InvalidError('seconds must be a positive number up to 86400');
+    }
+    const delta = Math.round(seconds);
+    if (delta < 1) throw new InvalidError('seconds must be at least 1');
+    return this.withMetaLock(slug, async () => {
+      const meta = await this.meta(slug);
+      if (!meta) throw new NotFoundError(`paper "${slug}"`);
+      const next: PaperMeta = {
+        ...meta,
+        readingSeconds: (meta.readingSeconds ?? 0) + delta,
+        lastReadAt: at.toISOString(),
+      };
+      await writeAtomic(join(this.dir(slug), 'meta.json'), JSON.stringify(next, null, 2) + '\n');
+      return next;
+    });
   }
 
   /**
@@ -158,65 +198,67 @@ export class Library {
    * fields are marked as edited, so they are never guessed again. The slug stays, so links keep working.
    */
   async update(slug: string, patch: Record<string, unknown>): Promise<PaperMeta> {
-    const meta = await this.meta(slug);
-    if (!meta) throw new NotFoundError(`paper "${slug}"`);
-    const next: PaperMeta = { ...meta };
-    const edited = new Set(meta.edited ?? []);
-    const text = (v: unknown, field: string, max: number) => {
-      if (typeof v !== 'string') throw new InvalidError(`${field} must be text`);
-      const t = v.replace(/\s+/g, ' ').trim();
-      if (t.length > max) throw new InvalidError(`${field} is longer than ${max} characters`);
-      return t;
-    };
-    if ('title' in patch) {
-      const t = text(patch.title, 'the title', 300);
-      if (!t) throw new InvalidError('the title is empty');
-      next.title = t;
-      edited.add('title');
-    }
-    if ('authors' in patch) {
-      const list = Array.isArray(patch.authors) ? patch.authors : typeof patch.authors === 'string' ? patch.authors.split(/\s*[,;]\s*/) : null;
-      if (!list) throw new InvalidError('authors must be a list of names');
-      const names = list.map((n, i) => text(n, `author ${i + 1}`, 120)).filter(Boolean).slice(0, 100);
-      if (names.length) next.authors = names;
-      else delete next.authors;
-      edited.add('authors');
-    }
-    if ('affiliation' in patch) {
-      const t = text(patch.affiliation, 'the affiliation', 200);
-      if (t) next.affiliation = t;
-      else delete next.affiliation;
-      edited.add('affiliation');
-    }
-    if ('sourceUrl' in patch) {
-      let t = text(patch.sourceUrl, 'the link', 2000);
-      if (t && !/^https?:\/\//i.test(t)) t = `https://${t}`;
-      if (t) {
-        try {
-          new URL(t);
-        } catch {
-          throw new InvalidError('the link is not a web address');
-        }
-        next.sourceUrl = t;
-      } else delete next.sourceUrl;
-      edited.add('sourceUrl');
-    }
-    if ('venue' in patch) {
-      const t = text(patch.venue, 'the venue', 120);
-      if (t) next.venue = t;
-      else delete next.venue;
-      edited.add('venue');
-    }
-    if ('published' in patch) {
-      const t = text(patch.published, 'the date', 10);
-      if (t && !/^\d{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?)?$/.test(t)) throw new InvalidError('the date must look like 2026, 2026-11 or 2026-11-03');
-      if (t) next.published = t;
-      else delete next.published;
-      edited.add('published');
-    }
-    next.edited = [...edited];
-    await writeAtomic(join(this.dir(slug), 'meta.json'), JSON.stringify(next, null, 2) + '\n');
-    return next;
+    return this.withMetaLock(slug, async () => {
+      const meta = await this.meta(slug);
+      if (!meta) throw new NotFoundError(`paper "${slug}"`);
+      const next: PaperMeta = { ...meta };
+      const edited = new Set(meta.edited ?? []);
+      const text = (v: unknown, field: string, max: number) => {
+        if (typeof v !== 'string') throw new InvalidError(`${field} must be text`);
+        const t = v.replace(/\s+/g, ' ').trim();
+        if (t.length > max) throw new InvalidError(`${field} is longer than ${max} characters`);
+        return t;
+      };
+      if ('title' in patch) {
+        const t = text(patch.title, 'the title', 300);
+        if (!t) throw new InvalidError('the title is empty');
+        next.title = t;
+        edited.add('title');
+      }
+      if ('authors' in patch) {
+        const list = Array.isArray(patch.authors) ? patch.authors : typeof patch.authors === 'string' ? patch.authors.split(/\s*[,;]\s*/) : null;
+        if (!list) throw new InvalidError('authors must be a list of names');
+        const names = list.map((n, i) => text(n, `author ${i + 1}`, 120)).filter(Boolean).slice(0, 100);
+        if (names.length) next.authors = names;
+        else delete next.authors;
+        edited.add('authors');
+      }
+      if ('affiliation' in patch) {
+        const t = text(patch.affiliation, 'the affiliation', 200);
+        if (t) next.affiliation = t;
+        else delete next.affiliation;
+        edited.add('affiliation');
+      }
+      if ('sourceUrl' in patch) {
+        let t = text(patch.sourceUrl, 'the link', 2000);
+        if (t && !/^https?:\/\//i.test(t)) t = `https://${t}`;
+        if (t) {
+          try {
+            new URL(t);
+          } catch {
+            throw new InvalidError('the link is not a web address');
+          }
+          next.sourceUrl = t;
+        } else delete next.sourceUrl;
+        edited.add('sourceUrl');
+      }
+      if ('venue' in patch) {
+        const t = text(patch.venue, 'the venue', 120);
+        if (t) next.venue = t;
+        else delete next.venue;
+        edited.add('venue');
+      }
+      if ('published' in patch) {
+        const t = text(patch.published, 'the date', 10);
+        if (t && !/^\d{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?)?$/.test(t)) throw new InvalidError('the date must look like 2026, 2026-11 or 2026-11-03');
+        if (t) next.published = t;
+        else delete next.published;
+        edited.add('published');
+      }
+      next.edited = [...edited];
+      await writeAtomic(join(this.dir(slug), 'meta.json'), JSON.stringify(next, null, 2) + '\n');
+      return next;
+    });
   }
 
   async loadAnnotations(slug: string): Promise<{ doc: AnnotationDoc; etag: string | null }> {

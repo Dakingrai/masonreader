@@ -10,6 +10,7 @@
  *   GET    /api/papers/:slug/annotations     the annotations document (ETag header)
  *   POST   /api/papers/from-url              add a paper from a link: { "url": "…" } (arXiv, OpenReview, a PDF, …)
  *   PATCH  /api/papers/:slug                 change its details: { title, authors, affiliation, sourceUrl, published }
+ *   POST   /api/papers/:slug/reading-time    add active reading seconds: { seconds }
  *   PUT    /api/papers/:slug/annotations     save it (If-Match: the ETag you loaded, or "none")
  *   GET    /api/papers/:slug/board           the board (Excalidraw scene), or null (ETag header)
  *   PUT    /api/papers/:slug/board           save it (If-Match, as for annotations)
@@ -131,6 +132,20 @@ export function createApp(opts: AppOptions): Hono {
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new InvalidError('send the details to change as JSON');
     return c.json(await library.update(c.req.param('slug'), body));
+  });
+
+  app.post('/api/papers/:slug/reading-time', async (c) => {
+    let body: { seconds?: unknown } | null = null;
+    try {
+      const raw = await c.req.text();
+      body = raw ? (JSON.parse(raw) as { seconds?: unknown }) : null;
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== 'object' || typeof body.seconds !== 'number') {
+      throw new InvalidError('send { "seconds": number }');
+    }
+    return c.json(await library.addReadingTime(c.req.param('slug'), body.seconds));
   });
 
   app.get('/api/papers/:slug/pdf', async (c) => {

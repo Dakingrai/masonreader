@@ -129,6 +129,10 @@ export interface PaperMeta {
   detailsRead?: number;
   /** Fields corrected by hand; they are never guessed again. */
   edited?: PaperField[];
+  /** Total active time spent reading this paper, in seconds. */
+  readingSeconds?: number;
+  /** When the paper was last actively read (ISO 8601 timestamp). */
+  lastReadAt?: string;
 }
 
 export type PaperField = 'title' | 'authors' | 'affiliation' | 'sourceUrl' | 'published' | 'venue';

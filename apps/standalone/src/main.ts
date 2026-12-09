@@ -33,6 +33,16 @@ function fmtDate(iso: string) {
   return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+/** Formats active reading seconds for the library row: "<1m read", "12m read", "1h 15m read". */
+function fmtReadingTime(seconds: number): string {
+  if (seconds < 60) return '<1m read';
+  const totalMinutes = Math.round(seconds / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (!hours) return `${minutes}m read`;
+  return minutes ? `${hours}h ${minutes}m read` : `${hours}h read`;
+}
+
 /** "2026-11" → "Nov 2026"; "2026" stays. */
 function fmtPublished(p: string) {
   const [y, m] = p.split('-').map(Number);
@@ -64,6 +74,15 @@ function paperRow(p: PaperMeta): HTMLLIElement {
     if (meta.sourceUrl) bits.push(el('a', { className: 'src', href: meta.sourceUrl, target: '_blank', rel: 'noopener noreferrer', textContent: hostOf(meta.sourceUrl), title: meta.sourceUrl }));
     if (meta.published) bits.push(el('span', { textContent: fmtPublished(meta.published) }));
     if (!bits.length) bits.push(el('span', { textContent: `Added ${fmtDate(meta.addedAt)}` }));
+    if (meta.readingSeconds && meta.readingSeconds > 0) {
+      bits.push(
+        el('span', {
+          className: 'read-time',
+          textContent: fmtReadingTime(meta.readingSeconds),
+          ...(meta.lastReadAt ? { title: `Last read ${fmtDate(meta.lastReadAt)}` } : {}),
+        }),
+      );
+    }
     const line = el('p', { className: 'm' });
     bits.forEach((b, i) => line.append(...(i ? [el('span', { className: 'dot', textContent: '·', ariaHidden: 'true' }), b] : [b])));
     const edit = el('button', { type: 'button', className: 'edit', textContent: 'Edit' });

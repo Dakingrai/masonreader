@@ -39,8 +39,9 @@ import {
   type ModelId,
   type NormRect,
 } from '@paper-reader/core';
-import { askStream, ServerBoardStore, ServerStore, StaticBoardStore, StaticStore } from './api.js';
+import { askStream, reportReadingTime, ServerBoardStore, ServerStore, StaticBoardStore, StaticStore } from './api.js';
 import { PdfView, type PageView } from './pdf-view.js';
+import { startReadingTimer } from './reading-time.js';
 import { BOARD_STYLES, STYLES } from './styles.js';
 import { layerText, offsetsFromRange, rangeFromOffsets, rectsFromRange, selectionRange } from './text-map.js';
 
@@ -96,6 +97,7 @@ export class PaperReaderElement extends HTMLElement {
   private loadToken = 0;
   private unmountBoard: (() => void) | null = null;
   private boardToken = 0;
+  private stopReadingTimer: (() => void) | null = null;
   /** The board's Excalidraw API, once it is up (for tests and host pages that need it). */
   boardApi: unknown = null;
 
@@ -140,6 +142,7 @@ export class PaperReaderElement extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this.stopReading();
     this.unmountBoard?.();
     this.unmountBoard = null;
     if (!this.els) return;
@@ -160,6 +163,7 @@ export class PaperReaderElement extends HTMLElement {
   private async startBoard() {
     const slug = this.slug;
     const token = ++this.boardToken;
+    this.stopReading();
     this.unmountBoard?.();
     this.unmountBoard = null;
     const { EXCALIDRAW_CSS, mountBoard } = await import('./board/mount.js');
@@ -188,6 +192,7 @@ export class PaperReaderElement extends HTMLElement {
       if (token !== this.boardToken) return unmount();
       container.querySelector('.banner')?.remove();
       this.unmountBoard = unmount;
+      if (!readonly) this.startReading(slug);
     } catch (err) {
       if (token !== this.boardToken) return;
       const message = err instanceof Error ? err.message : String(err);
@@ -237,6 +242,7 @@ export class PaperReaderElement extends HTMLElement {
 
   private async load() {
     const slug = this.slug;
+    this.stopReading();
     if (!slug) return this.showBanner('No paper given. Set the "paper" attribute.', true);
     const token = ++this.loadToken;
     this.flushSave();
@@ -265,6 +271,7 @@ export class PaperReaderElement extends HTMLElement {
       this.updatePageIndicator();
       this.renderRail();
       this.setStatus(this.isReadonly ? 'Read-only' : '');
+      if (!this.isReadonly) this.startReading(slug);
       this.emit('ready', { slug, pages: this.view.pageCount });
     } catch (err) {
       if (token !== this.loadToken) return;
@@ -746,6 +753,19 @@ export class PaperReaderElement extends HTMLElement {
   }
 
   // ---------------------------------------------------------------- helpers
+
+  private startReading(slug: string) {
+    this.stopReading();
+    const server = this.server;
+    this.stopReadingTimer = startReadingTimer({
+      send: (seconds, keepalive) => reportReadingTime(server, slug, seconds, keepalive),
+    });
+  }
+
+  private stopReading() {
+    this.stopReadingTimer?.();
+    this.stopReadingTimer = null;
+  }
 
   private setStatus(text: string, kind: 'info' | 'error' = 'info') {
     if (!this.els) return;

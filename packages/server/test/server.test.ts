@@ -103,6 +103,53 @@ describe('renaming', () => {
   });
 });
 
+describe('reading time', () => {
+  const report = (slug: string, body: unknown, contentType = 'application/json') =>
+    app.request(`/api/papers/${slug}/reading-time`, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': contentType } });
+
+  it('accumulates readingSeconds and sets lastReadAt in meta.json and the list', async () => {
+    await upload('p.pdf');
+    const first = await report('p', { seconds: 30 });
+    expect(first.status).toBe(200);
+    const meta1 = await json(first);
+    expect(meta1.readingSeconds).toBe(30);
+    expect(meta1.lastReadAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+
+    const second = await report('p', { seconds: 45 }, 'text/plain');
+    expect(second.status).toBe(200);
+    expect((await json(second)).readingSeconds).toBe(75);
+
+    const onDisk = JSON.parse(await readFile(join(root, 'p', 'meta.json'), 'utf8'));
+    expect(onDisk.readingSeconds).toBe(75);
+    expect(onDisk.lastReadAt).toBeTruthy();
+
+    const list = await json(app.request('/api/papers'));
+    expect(list[0].readingSeconds).toBe(75);
+  });
+
+  it('serialises concurrent reading-time updates and metadata edits without losing seconds', async () => {
+    await upload('p.pdf');
+    await Promise.all([
+      report('p', { seconds: 10 }),
+      report('p', { seconds: 20 }),
+      app.request('/api/papers/p', { method: 'PATCH', body: JSON.stringify({ title: 'Renamed' }), headers: { 'Content-Type': 'application/json' } }),
+      report('p', { seconds: 30 }),
+    ]);
+    const meta = await json(app.request('/api/papers/p'));
+    expect(meta.title).toBe('Renamed');
+    expect(meta.readingSeconds).toBe(60);
+  });
+
+  it('rejects invalid durations and unknown papers', async () => {
+    await upload('p.pdf');
+    expect((await report('p', { seconds: 0 })).status).toBe(400);
+    expect((await report('p', { seconds: -5 })).status).toBe(400);
+    expect((await report('p', { seconds: 100_000 })).status).toBe(400);
+    expect((await report('p', { seconds: '10' })).status).toBe(400);
+    expect((await report('nope', { seconds: 10 })).status).toBe(404);
+  });
+});
+
 describe('annotations', () => {
   it('starts empty, saves with If-Match, and detects conflicts', async () => {
     await upload('p.pdf');
