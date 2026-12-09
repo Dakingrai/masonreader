@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spike: Excalidraw inside Shadow DOM over a PDF page</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #f3f4f6; }
+  header { padding: 10px 16px; font-size: 14px; }
+  draw-spike { display: block; width: 900px; height: 860px; margin: 0 16px; }
+</style>
+</head>
+<body>
+<header>Spike: Excalidraw mounted inside a custom element's shadow root, over a PDF.js page. See docs/adr/0003.</header>
+<draw-spike></draw-spike>
+<script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

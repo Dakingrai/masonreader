@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Dakingrai/paper-reader/schema/annotations.v1.schema.json",
+  "title": "Paper reader annotations, version 1",
+  "description": "One file per paper: <library>/<slug>/annotations.json. Mirrors packages/core/src/types.ts; change both together.",
+  "type": "object",
+  "required": ["schemaVersion", "paper", "annotations"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "paper": {
+      "type": "object",
+      "required": ["slug"],
+      "properties": {
+        "slug": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,80}$" },
+        "title": { "type": "string" },
+        "pdfSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
+    "annotations": { "type": "array", "items": { "$ref": "#/$defs/annotation" } }
+  },
+  "$defs": {
+    "annotation": {
+      "type": "object",
+      "required": ["id", "type", "motivation", "created", "modified", "target", "body"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "Annotation" },
+        "motivation": { "enum": ["highlighting", "commenting", "questioning"] },
+        "created": { "type": "string", "format": "date-time" },
+        "modified": { "type": "string", "format": "date-time" },
+        "color": { "enum": ["mark", "red", "green", "blue"] },
+        "target": {
+          "type": "object",
+          "required": ["source", "page", "selector"],
+          "properties": {
+            "source": { "type": "string" },
+            "page": { "type": "integer", "minimum": 1 },
+            "selector": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/selector" } }
+          }
+        },
+        "body": { "type": "array", "items": { "$ref": "#/$defs/textualBody" } }
+      }
+    },
+    "selector": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "exact", "prefix", "suffix"],
+          "properties": {
+            "type": { "const": "TextQuoteSelector" },
+            "exact": { "type": "string", "minLength": 1 },
+            "prefix": { "type": "string" },
+            "suffix": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "start", "end"],
+          "properties": {
+            "type": { "const": "TextPositionSelector" },
+            "start": { "type": "integer", "minimum": 0 },
+            "end": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "rects"],
+          "properties": {
+            "type": { "const": "PageRectSelector" },
+            "rects": {
+              "type": "array",
+              "items": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number", "minimum": -0.01, "maximum": 1.01 } }
+            }
+          }
+        }
+      ]
+    },
+    "textualBody": {
+      "type": "object",
+      "required": ["type", "purpose", "value", "format", "creator", "created"],
+      "properties": {
+        "type": { "const": "TextualBody" },
+        "purpose": { "enum": ["commenting", "questioning", "replying", "tagging"] },
+        "value": { "type": "string" },
+        "format": { "enum": ["text/markdown", "text/plain"] },
+        "creator": {
+          "type": "object",
+          "required": ["type", "name"],
+          "properties": { "type": { "enum": ["Person", "Software"] }, "name": { "type": "string" } }
+        },
+        "created": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

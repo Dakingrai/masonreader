@@ -1,0 +1,26 @@
+{
+  "name": "@paper-reader/server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local companion server: keeps your library folder, serves PDFs, saves annotations, and talks to models so API keys never reach a browser.",
+  "type": "module",
+  "bin": {
+    "paper-reader": "./dist/cli.js"
+  },
+  "scripts": {
+    "dev": "tsx watch src/cli.ts serve",
+    "build": "esbuild src/cli.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/cli.js --packages=external --alias:@paper-reader/core=../core/src/index.ts --banner:js=\"#!/usr/bin/env node\"",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0",
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.23",
+    "pdfjs-dist": "^6.5.438"
+  },
+  "devDependencies": {
+    "@paper-reader/core": "*",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@paper-reader/core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Framework-free core: the annotation data model, text anchoring, and the storage and model-provider contracts.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p ."
+  }
+}

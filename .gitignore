@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+e2e/out/
+# Your library (PDFs, annotations) lives outside this repo by default.
+# If you point PAPER_READER_LIBRARY inside it, keep that folder out of git:
+library/
+__pycache__/
+.paper-reader-env-v2

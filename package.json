@@ -1,0 +1,31 @@
+{
+  "name": "paper-reader",
+  "private": true,
+  "version": "0.1.0",
+  "description": "A reader for research papers: highlight, ask models, draw and take notes on PDFs. Runs on its own or embeds in another web app as <paper-reader>.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "workspaces": [
+    "packages/core",
+    "packages/reader",
+    "packages/server",
+    "apps/standalone",
+    "apps/spikes/excalidraw-shadow"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,app -c blue,green \"npm run dev -w @paper-reader/server\" \"npm run dev -w @paper-reader/standalone\"",
+    "build": "npm run build -w @paper-reader/reader && npm run build -w @paper-reader/standalone && npm run build -w @paper-reader/server",
+    "start": "npm run build && node packages/server/dist/cli.js serve",
+    "test": "vitest run",
+    "typecheck": "tsc -p packages/core && tsc -p packages/server --noEmit && tsc -p packages/reader --noEmit && tsc -p apps/standalone --noEmit",
+    "spike:excalidraw": "npm run dev -w @paper-reader/spike-excalidraw-shadow"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "concurrently": "^9.2.0",
+    "typescript": "~5.9.3",
+    "vitest": "~4.0.18"
+  }
+}

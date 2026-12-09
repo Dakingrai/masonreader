@@ -1,0 +1,246 @@
+/*
+ * HTTP API. Binds to 127.0.0.1 only (see cli.ts): this server holds your API keys and your library,
+ * so it is never meant to be reachable from other machines.
+ *
+ *   GET    /api/health
+ *   GET    /api/papers                       list the library
+ *   POST   /api/papers                       add a PDF (raw bytes; X-Filename, optional X-Title, X-Source-Url)
+ *   GET    /api/papers/:slug                 one paper's meta
+ *   GET    /api/papers/:slug/pdf             the PDF
+ *   GET    /api/papers/:slug/annotations     the annotations document (ETag header)
+ *   POST   /api/papers/from-url              add a paper from a link: { "url": "…" } (arXiv, OpenReview, a PDF, …)
+ *   PATCH  /api/papers/:slug                 change its details: { title, authors, affiliation, sourceUrl, published }
+ *   PUT    /api/papers/:slug/annotations     save it (If-Match: the ETag you loaded, or "none")
+ *   GET    /api/papers/:slug/board           the board (Excalidraw scene), or null (ETag header)
+ *   PUT    /api/papers/:slug/board           save it (If-Match, as for annotations)
+ *   POST   /api/ask                          stream an answer (server-sent events of AskEvent)
+ *
+ * Browsers on other sites can reach localhost, so every request that carries an Origin header must
+ * come from an allowed origin; otherwise it is refused before any work is done.
+ */
+import { fetchPdf } from './fetch-pdf.js';
+import { readFile } from 'node:fs/promises';
+import { extname, join, normalize as normPath, resolve } from 'node:path';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { streamSSE } from 'hono/streaming';
+import { ConflictError, type AskRequest, type ModelProvider } from '@paper-reader/core';
+import { InvalidError, Library, NotFoundError } from './library.js';
+
+export interface AppOptions {
+  library: Library;
+  providers: Record<string, ModelProvider>;
+  allowedOrigins: string[];
+  /** Folder with the built standalone app, served at / when present. */
+  staticDir?: string;
+  maxUploadBytes?: number;
+  /** Let "add by link" reach this computer and the local network (for tests only). */
+  allowPrivateLinks?: boolean;
+}
+
+const MAX_BOARD_BYTES = 50 * 1024 * 1024;
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.jpg': 'image/jpeg',
+  '.json': 'application/json',
+  '.map': 'application/json',
+};
+
+function originAllowed(origin: string, allowed: string[]): boolean {
+  if (allowed.includes(origin)) return true;
+  // the standalone app in dev (Vite) and when served by this server
+  return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) && allowed.includes('local');
+}
+
+export function createApp(opts: AppOptions): Hono {
+  const { library, providers } = opts;
+  const allowed = opts.allowedOrigins;
+  const maxUpload = opts.maxUploadBytes ?? 200 * 1024 * 1024;
+  const app = new Hono();
+
+  app.use('/api/*', async (c, next) => {
+    const origin = c.req.header('origin');
+    if (origin && !originAllowed(origin, allowed)) {
+      return c.json({ error: `origin ${origin} is not allowed; add it to PAPER_READER_ALLOWED_ORIGINS` }, 403);
+    }
+    await next();
+  });
+  app.use(
+    '/api/*',
+    cors({
+      origin: (origin) => (originAllowed(origin, allowed) ? origin : null),
+      allowHeaders: ['Content-Type', 'If-Match', 'X-Filename', 'X-Title', 'X-Source-Url'],
+      exposeHeaders: ['ETag'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'OPTIONS'],
+      maxAge: 600,
+    }),
+  );
+
+  app.onError((err, c) => {
+    if (err instanceof NotFoundError) return c.json({ error: err.message }, 404);
+    if (err instanceof InvalidError) return c.json({ error: err.message, details: err.details }, 400);
+    if (err instanceof ConflictError) return c.json({ error: err.message }, 409);
+    console.error(err);
+    return c.json({ error: 'internal error' }, 500);
+  });
+
+  app.get('/api/health', (c) =>
+    c.json({ ok: true, library: library.root, models: Object.fromEntries(Object.entries(providers).map(([k, p]) => [k, p.id])) }),
+  );
+
+  app.get('/api/papers', async (c) => c.json(await library.list()));
+
+  app.post('/api/papers', async (c) => {
+    const len = Number(c.req.header('content-length') ?? 0);
+    if (len > maxUpload) throw new InvalidError(`PDF is larger than ${Math.round(maxUpload / 1e6)} MB`);
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    if (bytes.length > maxUpload) throw new InvalidError(`PDF is larger than ${Math.round(maxUpload / 1e6)} MB`);
+    const filename = decodeURIComponent(c.req.header('x-filename') ?? 'paper.pdf');
+    const title = c.req.header('x-title');
+    const sourceUrl = c.req.header('x-source-url');
+    const { meta, created } = await library.addPdf(bytes, filename, {
+      ...(title ? { title: decodeURIComponent(title) } : {}),
+      ...(sourceUrl ? { sourceUrl } : {}),
+    });
+    return c.json(meta, created ? 201 : 200);
+  });
+
+  app.post('/api/papers/from-url', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { url?: unknown } | null;
+    if (!body || typeof body.url !== 'string') throw new InvalidError('send { "url": "…" }');
+    const { bytes, filename, sourceUrl } = await fetchPdf(body.url, { maxBytes: maxUpload, ...(opts.allowPrivateLinks ? { allowPrivate: true } : {}) });
+    const { meta, created } = await library.addPdf(bytes, filename, { sourceUrl });
+    return c.json(meta, created ? 201 : 200);
+  });
+
+  app.get('/api/papers/:slug', async (c) => {
+    const meta = await library.meta(c.req.param('slug'));
+    if (!meta) throw new NotFoundError('paper');
+    return c.json(meta);
+  });
+
+  app.patch('/api/papers/:slug', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new InvalidError('send the details to change as JSON');
+    return c.json(await library.update(c.req.param('slug'), body));
+  });
+
+  app.get('/api/papers/:slug/pdf', async (c) => {
+    const slug = c.req.param('slug');
+    if (!(await library.meta(slug))) throw new NotFoundError('paper');
+    const bytes = await readFile(library.pdfPath(slug));
+    return c.body(bytes, 200, { 'Content-Type': 'application/pdf', 'Cache-Control': 'no-cache' });
+  });
+
+  app.get('/api/papers/:slug/annotations', async (c) => {
+    const { doc, etag } = await library.loadAnnotations(c.req.param('slug'));
+    c.header('ETag', etag ? `"${etag}"` : '"none"');
+    return c.json(doc);
+  });
+
+  app.put('/api/papers/:slug/annotations', async (c) => {
+    const ifMatch = c.req.header('if-match');
+    if (!ifMatch) return c.json({ error: 'If-Match header is required' }, 428);
+    const tag = ifMatch.replace(/^W\//, '').replace(/"/g, '');
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new InvalidError('body is not JSON');
+    }
+    const { etag } = await library.saveAnnotations(c.req.param('slug'), body, tag === 'none' ? null : tag);
+    c.header('ETag', `"${etag}"`);
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/papers/:slug/board', async (c) => {
+    const { board, etag } = await library.loadBoard(c.req.param('slug'));
+    c.header('ETag', etag ? `"${etag}"` : '"none"');
+    return c.json(board);
+  });
+
+  app.put('/api/papers/:slug/board', async (c) => {
+    const ifMatch = c.req.header('if-match');
+    if (!ifMatch) return c.json({ error: 'If-Match header is required' }, 428);
+    if (Number(c.req.header('content-length') ?? 0) > MAX_BOARD_BYTES) throw new InvalidError('board is larger than 50 MB');
+    const tag = ifMatch.replace(/^W\//, '').replace(/"/g, '');
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new InvalidError('body is not JSON');
+    }
+    const { etag } = await library.saveBoard(c.req.param('slug'), body, tag === 'none' ? null : tag);
+    c.header('ETag', `"${etag}"`);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/ask', async (c) => {
+    let req: AskRequest;
+    try {
+      req = (await c.req.json()) as AskRequest;
+    } catch {
+      throw new InvalidError('body is not JSON');
+    }
+    const sel = req?.selection;
+    const hasSomething = !!sel && (sel.exact?.trim() || req.context?.images?.length || req.question?.trim());
+    if (!sel || typeof sel.exact !== 'string' || !(sel.page === null || typeof sel.page === 'number') || !hasSomething) {
+      throw new InvalidError('selection is required: text, a region image, or a question');
+    }
+    const images = req.context?.images ?? [];
+    if (images.length > 4 || images.some((i) => !['image/jpeg', 'image/png'].includes(i.mediaType) || typeof i.data !== 'string' || i.data.length > 6_000_000)) {
+      throw new InvalidError('at most 4 JPEG or PNG images of up to about 4 MB each');
+    }
+    const provider = providers[req.model ?? 'claude'];
+    if (!provider) throw new InvalidError(`unknown model "${req.model}"`);
+    const request: AskRequest = {
+      slug: req.slug,
+      model: req.model ?? 'claude',
+      action: req.action ?? 'ask',
+      question: req.question ?? '',
+      selection: req.selection,
+      context: req.context ?? {},
+    };
+    return streamSSE(c, async (stream) => {
+      const ac = new AbortController();
+      stream.onAbort(() => ac.abort());
+      try {
+        for await (const ev of provider.ask(request, ac.signal)) {
+          await stream.writeSSE({ data: JSON.stringify(ev) });
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await stream.writeSSE({ data: JSON.stringify({ type: 'error', message }) });
+      }
+    });
+  });
+
+  if (opts.staticDir) {
+    const root = resolve(opts.staticDir);
+    app.get('*', async (c) => {
+      const url = new URL(c.req.url);
+      let rel = decodeURIComponent(url.pathname);
+      if (rel.endsWith('/')) rel += 'index.html';
+      const file = normPath(join(root, rel));
+      if (!file.startsWith(root)) return c.notFound();
+      try {
+        const data = await readFile(file);
+        return c.body(data, 200, { 'Content-Type': MIME[extname(file)] ?? 'application/octet-stream' });
+      } catch {
+        // single-page app: unknown paths get index.html
+        const index = await readFile(join(root, 'index.html')).catch(() => null);
+        return index ? c.body(index, 200, { 'Content-Type': MIME['.html']! }) : c.notFound();
+      }
+    });
+  }
+
+  return app;
+}
