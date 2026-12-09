@@ -280,6 +280,72 @@ describe('board', () => {
     expect(res.status).toBe(400);
     expect((await json(res)).details.join(' ')).toMatch(/excalidraw/);
   });
+
+  it('extracts multiple board images into <slug>/artifacts/, keeps board.excalidraw slim, and hydrates all of them back', async () => {
+    await upload('p.pdf');
+    const png1 = Buffer.from('fake-png-one').toString('base64');
+    const jpg2 = Buffer.from('fake-jpg-two').toString('base64');
+    const b1 = {
+      type: 'excalidraw',
+      version: 2,
+      source: 'paper-reader',
+      elements: [
+        { id: 'img1', type: 'image', fileId: 'fileone1234', status: 'pending', isDeleted: false },
+        { id: 'img2', type: 'image', fileId: 'filetwo5678', status: 'pending', isDeleted: false },
+      ],
+      appState: {},
+      files: {
+        fileone1234: { id: 'fileone1234', mimeType: 'image/png', dataURL: `data:image/png;base64,${png1}`, created: 1 },
+        filetwo5678: { id: 'filetwo5678', mimeType: 'image/jpeg', dataURL: `data:image/jpeg;base64,${jpg2}`, created: 2 },
+      },
+    };
+    const saved1 = await app.request('/api/papers/p/board', { method: 'PUT', body: JSON.stringify(b1), headers: { 'If-Match': '"none"', 'Content-Type': 'application/json' } });
+    expect(saved1.status).toBe(200);
+    const etag1 = saved1.headers.get('etag')!;
+    expect(saved1.headers.get('x-board-artifacts')?.split(',').sort()).toEqual(['fileone1234', 'filetwo5678']);
+
+    // Both files live as real files in <slug>/artifacts/, and board.excalidraw stays slim
+    expect((await readFile(join(root, 'p', 'artifacts', 'fileone1234.png'))).toString()).toBe('fake-png-one');
+    expect((await readFile(join(root, 'p', 'artifacts', 'filetwo5678.jpg'))).toString()).toBe('fake-jpg-two');
+    const onDisk = JSON.parse(await readFile(join(root, 'p', 'board.excalidraw'), 'utf8'));
+    expect(onDisk.files).toEqual({});
+
+    // A later save with files: {} (e.g. after editing or conflict) NEVER loses either image
+    const b2 = { ...b1, files: {} };
+    const saved2 = await app.request('/api/papers/p/board', { method: 'PUT', body: JSON.stringify(b2), headers: { 'If-Match': etag1, 'Content-Type': 'application/json' } });
+    expect(saved2.status).toBe(200);
+
+    // GET /board hydrates BOTH images back from artifacts/
+    const loaded = await app.request('/api/papers/p/board');
+    expect(loaded.status).toBe(200);
+    expect(loaded.headers.get('x-board-artifacts')?.split(',').sort()).toEqual(['fileone1234', 'filetwo5678']);
+    const loadedBody = await json(loaded);
+    expect(loadedBody.files.fileone1234.dataURL).toBe(`data:image/png;base64,${png1}`);
+    expect(loadedBody.files.filetwo5678.dataURL).toBe(`data:image/jpeg;base64,${jpg2}`);
+  });
+
+  it('supports direct artifact upload, listing, retrieval, and rejects invalid ids', async () => {
+    await upload('p.pdf');
+    const bytes = Buffer.from('direct-png-bytes');
+    const up = await app.request('/api/papers/p/artifacts/abc_123', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mimeType: 'image/png', dataURL: `data:image/png;base64,${bytes.toString('base64')}` }),
+    });
+    expect(up.status).toBe(200);
+    expect(await json(up)).toMatchObject({ id: 'abc_123', filename: 'abc_123.png', mimeType: 'image/png', bytes: bytes.length });
+
+    const list = await json(app.request('/api/papers/p/artifacts'));
+    expect(list.map((a: { filename: string }) => a.filename)).toEqual(['abc_123.png']);
+
+    const raw = await app.request('/api/papers/p/artifacts/abc_123');
+    expect(raw.status).toBe(200);
+    expect(raw.headers.get('content-type')).toBe('image/png');
+    expect(Buffer.from(await raw.arrayBuffer())).toEqual(bytes);
+
+    expect((await app.request('/api/papers/p/artifacts/..%2Fbad', { method: 'PUT', body: bytes, headers: { 'Content-Type': 'image/png' } })).status).toBe(400);
+    expect((await app.request('/api/papers/p/artifacts/page:p:1', { method: 'PUT', body: bytes, headers: { 'Content-Type': 'image/png' } })).status).toBe(400);
+  });
 });
 
 describe('ask about a board selection', () => {

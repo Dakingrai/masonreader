@@ -65,6 +65,7 @@ export async function mountBoard(container: HTMLElement, opts: MountOptions): Pr
       annotations={opts.annotations}
       initialBoard={board.board}
       initialEtag={board.etag}
+      initialStoredArtifacts={board.storedArtifacts ?? []}
       initialAnnotations={ann?.doc ?? null}
       initialAnnotationsEtag={ann?.etag ?? null}
       emit={opts.emit}

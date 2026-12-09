@@ -8,6 +8,7 @@
  *       annotations.json   highlights, questions, answers (schema/annotations.v1.schema.json)
  *
  *       board.excalidraw   the board: an Excalidraw scene (page pictures are not stored)
+ *       artifacts/         images and other media added to this paper's board (<fileId>.png, ...)
  *
  * Later modes add notebook.md beside these. Everything is plain JSON/Markdown
  * so the folder can be a private git repo. Writes go to a temp file and are renamed into place, so a
@@ -17,8 +18,9 @@ import { DETAILS_VERSION, enrichDetails, mergeDetails, readDetails } from './det
 import type { ArxivListing } from './venue.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import {
+  BOARD_PAGE_FILE_PREFIX,
   ConflictError,
   emptyDoc,
   isValidSlug,
@@ -29,6 +31,81 @@ import {
   type BoardDoc,
   type PaperMeta,
 } from '@paper-reader/core';
+
+export interface ArtifactInfo {
+  id: string;
+  filename: string;
+  mimeType: string;
+  bytes: number;
+  created: number;
+}
+
+export interface ArtifactData extends ArtifactInfo {
+  data: Uint8Array<ArrayBuffer>;
+}
+
+const ARTIFACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
+
+const ARTIFACT_EXT: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/svg+xml': '.svg',
+  'image/bmp': '.bmp',
+  'image/avif': '.avif',
+  'image/x-icon': '.ico',
+  'image/vnd.microsoft.icon': '.ico',
+};
+
+const ARTIFACT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.bin': 'application/octet-stream',
+};
+
+export function isValidArtifactId(id: string): boolean {
+  return ARTIFACT_ID_PATTERN.test(id) && !id.startsWith(BOARD_PAGE_FILE_PREFIX);
+}
+
+function normMime(mime: string | undefined): string {
+  const clean = (mime ?? '').split(';')[0]!.trim().toLowerCase();
+  return clean || 'application/octet-stream';
+}
+
+function extForMime(mime: string): string {
+  return ARTIFACT_EXT[normMime(mime)] ?? '.bin';
+}
+
+function mimeForExt(ext: string): string {
+  return ARTIFACT_MIME[ext.toLowerCase()] ?? 'application/octet-stream';
+}
+
+/** Decodes a data: URL (base64 or URL-encoded, e.g. SVG) into raw bytes and its MIME type. */
+export function decodeDataUrl(dataURL: string): { mimeType: string; bytes: Uint8Array } | null {
+  const b64 = /^data:([^;,]+)(?:;[^;,]*)*;base64,([\s\S]+)$/i.exec(dataURL);
+  if (b64) {
+    return { mimeType: normMime(b64[1]), bytes: Buffer.from(b64[2]!.replace(/\s+/g, ''), 'base64') };
+  }
+  const plain = /^data:([^;,]+)(?:;[^,]*)?,([\s\S]+)$/i.exec(dataURL);
+  if (plain) {
+    try {
+      return { mimeType: normMime(plain[1]), bytes: Buffer.from(decodeURIComponent(plain[2]!), 'utf8') };
+    } catch {
+      return { mimeType: normMime(plain[1]), bytes: Buffer.from(plain[2]!, 'utf8') };
+    }
+  }
+  return null;
+}
 
 export class NotFoundError extends Error {
   constructor(what: string) {
@@ -100,6 +177,68 @@ export class Library {
 
   pdfPath(slug: string): string {
     return join(this.dir(slug), 'paper.pdf');
+  }
+
+  artifactsDir(slug: string): string {
+    return join(this.dir(slug), 'artifacts');
+  }
+
+  /** Stores one media artifact under <library>/<slug>/artifacts/<id><ext>. */
+  async saveArtifact(slug: string, id: string, bytes: Uint8Array, mimeType: string): Promise<ArtifactInfo> {
+    if (!(await this.meta(slug))) throw new NotFoundError(`paper "${slug}"`);
+    if (!isValidArtifactId(id)) throw new InvalidError(`invalid artifact id "${id}"`);
+    if (bytes.length === 0) throw new InvalidError('artifact is empty');
+    if (bytes.length > MAX_ARTIFACT_BYTES) throw new InvalidError(`artifact is larger than ${Math.round(MAX_ARTIFACT_BYTES / 1e6)} MB`);
+
+    const mime = normMime(mimeType);
+    const ext = extForMime(mime);
+    const filename = `${id}${ext}`;
+    const dir = this.artifactsDir(slug);
+    await mkdir(dir, { recursive: true });
+    const p = join(dir, filename);
+    if (!(await exists(p))) {
+      await writeAtomic(p, bytes);
+    }
+    const st = await stat(p);
+    return { id, filename, mimeType: mime, bytes: st.size, created: Math.round(st.mtimeMs) };
+  }
+
+  /** Reads one artifact from <library>/<slug>/artifacts/, matching <id>.* by extension. */
+  async loadArtifact(slug: string, id: string): Promise<ArtifactData | null> {
+    if (!(await this.meta(slug))) throw new NotFoundError(`paper "${slug}"`);
+    if (!isValidArtifactId(id)) throw new InvalidError(`invalid artifact id "${id}"`);
+    const dir = this.artifactsDir(slug);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const match = entries.find((e) => e.isFile() && e.name.startsWith(`${id}.`) && e.name.slice(id.length) === extname(e.name));
+    if (!match) return null;
+    const p = join(dir, match.name);
+    const [data, st] = await Promise.all([readFile(p), stat(p)]);
+    return {
+      id,
+      filename: match.name,
+      mimeType: mimeForExt(extname(match.name)),
+      bytes: data.length,
+      created: Math.round(st.mtimeMs),
+      data: new Uint8Array(data),
+    };
+  }
+
+  /** Lists all media artifacts stored in <library>/<slug>/artifacts/. */
+  async listArtifacts(slug: string): Promise<ArtifactInfo[]> {
+    if (!(await this.meta(slug))) throw new NotFoundError(`paper "${slug}"`);
+    const dir = this.artifactsDir(slug);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const out: ArtifactInfo[] = [];
+    for (const e of entries) {
+      if (!e.isFile()) continue;
+      const ext = extname(e.name);
+      const id = ext ? e.name.slice(0, -ext.length) : e.name;
+      if (!isValidArtifactId(id) || !ext) continue;
+      const st = await stat(join(dir, e.name)).catch(() => null);
+      if (!st) continue;
+      out.push({ id, filename: e.name, mimeType: mimeForExt(ext), bytes: st.size, created: Math.round(st.mtimeMs) });
+    }
+    return out.sort((a, b) => a.created - b.created);
   }
 
   async list(): Promise<PaperMeta[]> {
@@ -296,24 +435,79 @@ export class Library {
     return { etag: sha256(raw) };
   }
 
-  async loadBoard(slug: string): Promise<{ board: BoardDoc | null; etag: string | null }> {
+  async loadBoard(slug: string): Promise<{ board: BoardDoc | null; etag: string | null; storedArtifacts: string[] }> {
     if (!(await this.meta(slug))) throw new NotFoundError(`paper "${slug}"`);
     const p = join(this.dir(slug), 'board.excalidraw');
-    if (!(await exists(p))) return { board: null, etag: null };
+    if (!(await exists(p))) return { board: null, etag: null, storedArtifacts: [] };
     const raw = await readFile(p, 'utf8');
-    return { board: JSON.parse(raw) as BoardDoc, etag: sha256(raw) };
+    const etag = sha256(raw);
+    const board = JSON.parse(raw) as BoardDoc;
+
+    // Hydrate any non-page image elements from <slug>/artifacts/, while preserving legacy inline files.
+    const files: Record<string, unknown> = { ...((board.files as Record<string, unknown> | undefined) ?? {}) };
+    const storedArtifacts: string[] = [];
+    const referenced = new Set<string>();
+    for (const el of board.elements ?? []) {
+      const rec = el as { type?: unknown; isDeleted?: unknown; fileId?: unknown };
+      if (rec?.type === 'image' && !rec.isDeleted && typeof rec.fileId === 'string' && isValidArtifactId(rec.fileId)) {
+        referenced.add(rec.fileId);
+      }
+    }
+    for (const id of referenced) {
+      const art = await this.loadArtifact(slug, id).catch(() => null);
+      if (art) {
+        storedArtifacts.push(id);
+        const existing = files[id] as { dataURL?: unknown } | undefined;
+        if (!existing || typeof existing.dataURL !== 'string') {
+          files[id] = {
+            id,
+            mimeType: art.mimeType,
+            dataURL: `data:${art.mimeType};base64,${Buffer.from(art.data).toString('base64')}`,
+            created: art.created,
+            lastRetrieved: art.created,
+          };
+        }
+      }
+    }
+    board.files = files;
+    return { board, etag, storedArtifacts };
   }
 
-  /** Saves the board, with the same conflict check as saveAnnotations. */
-  async saveBoard(slug: string, board: unknown, ifMatch: string | null): Promise<{ etag: string }> {
+  /**
+   * Saves the board, with the same conflict check as saveAnnotations.
+   * Any non-page media files included in `board.files` are extracted into <library>/<slug>/artifacts/
+   * and stripped from board.excalidraw so the scene JSON stays small and media is never overwritten.
+   */
+  async saveBoard(slug: string, board: unknown, ifMatch: string | null): Promise<{ etag: string; storedArtifacts: string[] }> {
     if (!(await this.meta(slug))) throw new NotFoundError(`paper "${slug}"`);
     const errs = validateBoard(board);
     if (errs.length) throw new InvalidError('board is not valid', errs);
     const p = join(this.dir(slug), 'board.excalidraw');
     const current = (await exists(p)) ? sha256(await readFile(p, 'utf8')) : null;
     if (current !== ifMatch) throw new ConflictError();
-    const raw = JSON.stringify(board) + '\n';
+
+    const doc = board as BoardDoc;
+    const storedArtifacts: string[] = [];
+    const remainingFiles: Record<string, unknown> = {};
+    if (doc.files && typeof doc.files === 'object') {
+      for (const [id, entry] of Object.entries(doc.files)) {
+        if (id.startsWith(BOARD_PAGE_FILE_PREFIX)) continue;
+        const rec = entry as { id?: unknown; mimeType?: unknown; dataURL?: unknown } | null;
+        if (isValidArtifactId(id) && rec && typeof rec.dataURL === 'string') {
+          const decoded = decodeDataUrl(rec.dataURL);
+          if (decoded && decoded.bytes.length > 0) {
+            const mime = typeof rec.mimeType === 'string' && rec.mimeType ? rec.mimeType : decoded.mimeType;
+            await this.saveArtifact(slug, id, decoded.bytes, mime);
+            storedArtifacts.push(id);
+            continue;
+          }
+        }
+        remainingFiles[id] = entry;
+      }
+    }
+    const slim: BoardDoc = { ...doc, files: remainingFiles };
+    const raw = JSON.stringify(slim) + '\n';
     await writeAtomic(p, raw);
-    return { etag: sha256(raw) };
+    return { etag: sha256(raw), storedArtifacts };
   }
 }

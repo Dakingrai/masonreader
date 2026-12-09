@@ -364,6 +364,7 @@ export interface BoardProps {
   annotations: AnnotationStore;
   initialBoard: BoardDoc | null;
   initialEtag: string | null;
+  initialStoredArtifacts?: string[];
   initialAnnotations: AnnotationDoc | null;
   initialAnnotationsEtag: string | null;
   onApi?: (api: ExcalidrawImperativeAPI) => void;
@@ -407,10 +408,33 @@ export function Board(props: BoardProps) {
 
   const etag = useRef(props.initialEtag);
   const knownFiles = useRef<BinaryFiles>(userFiles(initial.files) as BinaryFiles);
+  const uploadedArtifacts = useRef(new Set<string>(props.initialStoredArtifacts ?? []));
+  const uploadingArtifacts = useRef(new Map<string, Promise<void>>());
   const saved = useRef(liveSceneSignature(initial.elements, knownFiles.current));
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saving = useRef<Promise<void> | null>(null);
   const selRef = useRef(0);
+
+  /** Uploads a single user media file immediately to <library>/<slug>/artifacts/. */
+  const uploadArtifact = useCallback(
+    (file: BinaryFileData) => {
+      if (readonly || !boardStore.saveArtifact || !file.dataURL) return;
+      if (uploadedArtifacts.current.has(file.id) || uploadingArtifacts.current.has(file.id)) return;
+      const p = boardStore
+        .saveArtifact(slug, file.id, { mimeType: file.mimeType, dataURL: file.dataURL })
+        .then(() => {
+          uploadedArtifacts.current.add(file.id);
+        })
+        .catch(() => {
+          /* fallback: save() will include any un-uploaded file inline so saveBoard extracts it */
+        })
+        .finally(() => {
+          uploadingArtifacts.current.delete(file.id);
+        });
+      uploadingArtifacts.current.set(file.id, p);
+    },
+    [boardStore, readonly, slug],
+  );
 
   const save = useCallback(async (): Promise<void> => {
     saveTimer.current = null;
@@ -423,11 +447,18 @@ export function Board(props: BoardProps) {
       const elements = api.getSceneElements();
       const files = mergeBoardFiles(knownFiles.current, api.getFiles()) as BinaryFiles;
       knownFiles.current = files;
-      const board = JSON.parse(serializeAsJSON(elements, api.getAppState(), files, 'local')) as BoardDoc;
+      for (const file of Object.values(files)) uploadArtifact(file);
+      if (uploadingArtifacts.current.size) {
+        await Promise.allSettled([...uploadingArtifacts.current.values()]);
+      }
+      // Files already stored in <slug>/artifacts/ do not need to be re-sent in board.excalidraw.
+      const inlineFiles = Object.fromEntries(Object.entries(files).filter(([id]) => !uploadedArtifacts.current.has(id))) as BinaryFiles;
+      const board = JSON.parse(serializeAsJSON(elements, api.getAppState(), inlineFiles, 'local')) as BoardDoc;
       board.source = 'paper-reader';
       try {
         const res = await boardStore.save(slug, board, etag.current);
         etag.current = res.etag;
+        for (const id of res.storedArtifacts ?? []) uploadedArtifacts.current.add(id);
         saved.current = liveSceneSignature(elements, files);
         setStatus({ text: 'Saved', kind: 'info' });
         emit('saved', { slug, board: true });
@@ -436,6 +467,7 @@ export function Board(props: BoardProps) {
           // saved elsewhere (another tab?): keep the newest copy of every element and every user file, then save again
           const remote = await boardStore.load(slug);
           etag.current = remote.etag;
+          for (const id of remote.storedArtifacts ?? []) uploadedArtifacts.current.add(id);
           const remoteFiles = userFiles((remote.board?.files ?? {}) as BinaryFiles) as BinaryFiles;
           knownFiles.current = mergeBoardFiles(remoteFiles, knownFiles.current, api.getFiles()) as BinaryFiles;
           const have = api.getFiles();
@@ -456,7 +488,7 @@ export function Board(props: BoardProps) {
     } finally {
       saving.current = null;
     }
-  }, [api, boardStore, emit, readonly, slug]);
+  }, [api, boardStore, emit, readonly, slug, uploadArtifact]);
 
   const scheduleSave = useCallback(() => {
     setStatus({ text: 'Saving…', kind: 'info' });
@@ -515,6 +547,8 @@ export function Board(props: BoardProps) {
     const have = api.getFiles();
     const missingSavedFiles = Object.values(knownFiles.current).filter((f) => !have[f.id]);
     if (missingSavedFiles.length) api.addFiles(missingSavedFiles);
+    // Migrate any legacy inline files from older board.excalidraw files into <slug>/artifacts/.
+    for (const file of Object.values(knownFiles.current)) uploadArtifact(file);
     if (!readonly) upgradeBoard(api, notes.doc);
     refreshMissing(api.getSceneElements());
     void loadPageImages().then(() => emit('ready', { slug, title, pages: pdf.pageCount, mode: 'board' }));
@@ -536,10 +570,11 @@ export function Board(props: BoardProps) {
       const currentFiles = userFiles(files) as BinaryFiles;
       if (Object.keys(currentFiles).length) {
         knownFiles.current = mergeBoardFiles(knownFiles.current, currentFiles) as BinaryFiles;
+        for (const file of Object.values(currentFiles)) uploadArtifact(file);
       }
       if (liveSceneSignature(els, knownFiles.current) !== saved.current) scheduleSave();
     },
-    [readonly, refreshMissing, scheduleSave],
+    [readonly, refreshMissing, scheduleSave, uploadArtifact],
   );
 
   /**

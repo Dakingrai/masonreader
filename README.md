@@ -31,9 +31,10 @@ Your library goes to `~/paper-reader-library` unless `PAPER_READER_LIBRARY` says
 
 ```
 <library>/<slug>/paper.pdf
-<library>/<slug>/meta.json          title, date added, sha256 of the PDF
+<library>/<slug>/meta.json          title, date added, sha256 of the PDF, reading time
 <library>/<slug>/annotations.json   highlights, notes, questions and answers
 <library>/<slug>/board.excalidraw   the board, in Excalidraw's own format
+<library>/<slug>/artifacts/         images and other media added to the board
 ```
 
 These are plain JSON files, so the library can be a private git repo.

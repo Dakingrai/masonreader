@@ -122,8 +122,16 @@ export async function askStream(base: string, req: AskRequest, onEvent: (e: AskE
 /** Loads and saves the board (an Excalidraw scene) through the server, with the same conflict check. */
 export interface BoardStore {
   readonly readonly: boolean;
-  load(slug: string): Promise<{ board: BoardDoc | null; etag: string | null }>;
-  save(slug: string, board: BoardDoc, etag: string | null): Promise<{ etag: string }>;
+  load(slug: string): Promise<{ board: BoardDoc | null; etag: string | null; storedArtifacts?: string[] }>;
+  save(slug: string, board: BoardDoc, etag: string | null): Promise<{ etag: string; storedArtifacts?: string[] }>;
+  saveArtifact?(slug: string, id: string, file: { mimeType: string; dataURL: string }): Promise<void>;
+}
+
+function parseArtifactHeader(res: Response): string[] {
+  return (res.headers.get('x-board-artifacts') ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export class ServerBoardStore implements BoardStore {
@@ -134,7 +142,11 @@ export class ServerBoardStore implements BoardStore {
     const res = await fetch(join(this.base, `/api/papers/${encodeURIComponent(slug)}/board`));
     if (!res.ok) throw new Error(`could not load the board (${res.status})`);
     const tag = res.headers.get('etag')?.replace(/"/g, '') ?? 'none';
-    return { board: (await res.json()) as BoardDoc | null, etag: tag === 'none' ? null : tag };
+    return {
+      board: (await res.json()) as BoardDoc | null,
+      etag: tag === 'none' ? null : tag,
+      storedArtifacts: parseArtifactHeader(res),
+    };
   }
 
   async save(slug: string, board: BoardDoc, etag: string | null) {
@@ -148,7 +160,22 @@ export class ServerBoardStore implements BoardStore {
       const body = await res.json().catch(() => ({}));
       throw new Error(`could not save the board (${res.status}): ${body.error ?? ''} ${(body.details ?? []).join('; ')}`);
     }
-    return { etag: (res.headers.get('etag') ?? '').replace(/"/g, '') };
+    return {
+      etag: (res.headers.get('etag') ?? '').replace(/"/g, ''),
+      storedArtifacts: parseArtifactHeader(res),
+    };
+  }
+
+  async saveArtifact(slug: string, id: string, file: { mimeType: string; dataURL: string }) {
+    const res = await fetch(join(this.base, `/api/papers/${encodeURIComponent(slug)}/artifacts/${encodeURIComponent(id)}`), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(file),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(`could not save artifact (${res.status}): ${body.error ?? ''}`);
+    }
   }
 }
 
