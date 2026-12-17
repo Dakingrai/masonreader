@@ -10,6 +10,7 @@
 import {
   formatPaperCitation,
   getSelector,
+  inlineMarkdownToHtml,
   newBlockId,
   nextPaperBadge,
   noteToDistillHtml,
@@ -76,6 +77,111 @@ function makeAutoTextarea(opts: {
   }
   requestAnimationFrame(() => autoResize(ta));
   return ta;
+}
+
+function wrapInlineMarker(text: string, marker: string): string {
+  const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(text);
+  if (!m || !m[2]) return text;
+  return `${m[1]}${marker}${m[2]}${marker}${m[3]}`;
+}
+
+/** Converts a contenteditable DOM tree into clean inline Markdown (**bold**, *italic*, \n). */
+function domToInlineMarkdown(root: HTMLElement): string {
+  const walk = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return (node.nodeValue ?? '').replace(/\u00a0/g, ' ');
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const elem = node as HTMLElement;
+    const tag = elem.tagName.toLowerCase();
+    if (tag === 'br') return '\n';
+
+    let inner = '';
+    for (const child of Array.from(elem.childNodes)) {
+      inner += walk(child);
+    }
+
+    const fw = elem.style?.fontWeight ?? '';
+    const isBold = tag === 'strong' || tag === 'b' || fw === 'bold' || Number(fw) >= 600;
+    const isItalic = tag === 'em' || tag === 'i' || elem.style?.fontStyle === 'italic';
+
+    if (isBold && isItalic) inner = wrapInlineMarker(inner, '***');
+    else if (isBold) inner = wrapInlineMarker(inner, '**');
+    else if (isItalic) inner = wrapInlineMarker(inner, '*');
+
+    if (tag === 'div' || tag === 'p') {
+      return `\n${inner}`;
+    }
+    return inner;
+  };
+
+  let out = '';
+  const children = Array.from(root.childNodes);
+  for (let i = 0; i < children.length; i += 1) {
+    const ch = children[i]!;
+    // Ignore browser-inserted trailing sentinel <br> in empty/end-of-line contenteditable
+    if (i === children.length - 1 && ch.nodeType === Node.ELEMENT_NODE && (ch as HTMLElement).tagName === 'BR') {
+      continue;
+    }
+    const piece = walk(ch);
+    if (i === 0 && piece.startsWith('\n') && ch.nodeType === Node.ELEMENT_NODE && ['DIV', 'P'].includes((ch as HTMLElement).tagName)) {
+      out += piece.slice(1);
+    } else {
+      out += piece;
+    }
+  }
+  return out;
+}
+
+function makeRichEditable(opts: {
+  className: string;
+  value: string;
+  placeholder?: string;
+  ariaLabel: string;
+  onInput: (val: string) => void;
+  onKeyDown?: (e: KeyboardEvent, node: HTMLElement) => void;
+}): HTMLElement {
+  const div = el('div', {
+    className: `ed-field ed-rich ${opts.className}`.trim(),
+    contentEditable: 'true',
+  });
+  div.setAttribute('role', 'textbox');
+  div.setAttribute('aria-multiline', 'true');
+  div.setAttribute('aria-label', opts.ariaLabel);
+  if (opts.placeholder) div.dataset.placeholder = opts.placeholder;
+  div.innerHTML = opts.value ? inlineMarkdownToHtml(opts.value) : '';
+
+  const emit = () => {
+    const val = domToInlineMarkdown(div);
+    if (!val && div.innerHTML) div.innerHTML = '';
+    opts.onInput(val);
+  };
+
+  div.addEventListener('input', emit);
+  div.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    document.execCommand('insertText', false, text);
+  });
+  div.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'b') {
+        e.preventDefault();
+        document.execCommand('bold');
+        emit();
+        return;
+      }
+      if (k === 'i') {
+        e.preventDefault();
+        document.execCommand('italic');
+        emit();
+        return;
+      }
+    }
+    opts.onKeyDown?.(e, div);
+  });
+  return div;
 }
 
 /** Lightweight LaTeX -> readable typographic math preview for Distill equation blocks. */
@@ -1699,8 +1805,47 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
     return wrap;
   }
 
+  function makeFormatButtons(getTarget: () => HTMLElement | null): HTMLElement[] {
+    const apply = (cmd: 'bold' | 'italic') => {
+      const target = getTarget();
+      if (!target) return;
+      const sel = window.getSelection();
+      const inside = sel && sel.rangeCount > 0 && target.contains(sel.anchorNode);
+      if (!inside) target.focus();
+      document.execCommand(cmd);
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    const boldBtn = el('button', {
+      type: 'button',
+      className: 'blk-btn blk-fmt-btn',
+      textContent: 'B',
+      title: 'Bold (⌘B)',
+    });
+    boldBtn.style.fontWeight = '700';
+    boldBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      apply('bold');
+    });
+
+    const italicBtn = el('button', {
+      type: 'button',
+      className: 'blk-btn blk-fmt-btn',
+      textContent: 'I',
+      title: 'Italic (⌘I)',
+    });
+    italicBtn.style.fontStyle = 'italic';
+    italicBtn.style.fontFamily = 'var(--serif)';
+    italicBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      apply('italic');
+    });
+
+    return [boldBtn, italicBtn];
+  }
+
   function renderTextBlock(block: TextBlock, idx: number): HTMLElement {
-    const ta = makeAutoTextarea({
+    const ed = makeRichEditable({
       className: 'block-text',
       value: block.text,
       placeholder: 'Write your synthesis… (type / to insert a block)',
@@ -1708,7 +1853,7 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
       onInput: (val) => {
         if (val === '/') {
           block.text = '';
-          ta.value = '';
+          ed.innerHTML = '';
           slashOpen = true;
           slashInsertAfterIdx = idx;
           renderSlashDock();
@@ -1724,7 +1869,7 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
         }
       },
     });
-    const wrap = el('div', { className: 'note-block' }, ta, blockControls(idx));
+    const wrap = el('div', { className: 'note-block' }, ed, blockControls(idx, makeFormatButtons(() => ed)));
     wrap.dataset.blockId = block.id;
     return wrap;
   }
@@ -1941,9 +2086,10 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
 
   function renderListBlock(block: ListBlock, idx: number): HTMLElement {
     const ul = el('ul', { className: 'block-list' });
+    let lastFocusedItem: HTMLElement | null = null;
     block.items.forEach((item, ii) => {
-      const ta = makeAutoTextarea({
-        className: '',
+      const ed = makeRichEditable({
+        className: 'block-list-item',
         value: item,
         placeholder: 'Add an open question or point…',
         ariaLabel: `List item ${ii + 1}`,
@@ -1965,8 +2111,11 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
           }
         },
       });
-      ta.dataset.itemKey = `${block.id}:${ii}`;
-      ul.append(el('li', {}, ta));
+      ed.dataset.itemKey = `${block.id}:${ii}`;
+      ed.addEventListener('focus', () => {
+        lastFocusedItem = ed;
+      });
+      ul.append(el('li', {}, ed));
     });
 
     const addBtn = el('button', { type: 'button', className: 'block-list-add', textContent: '+ Add item' });
@@ -1976,7 +2125,8 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
       renderBlocks(`${block.id}:${block.items.length - 1}`);
     });
 
-    const wrap = el('div', { className: 'note-block' }, ul, addBtn, blockControls(idx));
+    const fmtBtns = makeFormatButtons(() => lastFocusedItem ?? ul.querySelector<HTMLElement>('.ed-rich'));
+    const wrap = el('div', { className: 'note-block' }, ul, addBtn, blockControls(idx, fmtBtns));
     wrap.dataset.blockId = block.id;
     return wrap;
   }
@@ -2210,7 +2360,7 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
           return;
         }
         const blk = blocksEl.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(focusKey)}"]`);
-        const field = blk?.querySelector<HTMLElement>('textarea, input');
+        const field = blk?.querySelector<HTMLElement>('textarea, input, [contenteditable="true"]');
         field?.focus();
       });
     }
@@ -2389,8 +2539,62 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
   window.addEventListener('pointermove', onPointerMove);
   window.addEventListener('pointerup', onPointerUp);
 
+  // ---- Floating Selection Formatting Bubble (Bold / Italic) ----
+  const fmtBoldBtn = el('button', { type: 'button', className: 'format-bubble-btn is-bold', textContent: 'B', title: 'Bold (⌘B)' });
+  const fmtItalicBtn = el('button', { type: 'button', className: 'format-bubble-btn is-italic', textContent: 'I', title: 'Italic (⌘I)' });
+  const formatBubble = el('div', { className: 'format-bubble', role: 'toolbar' }, fmtBoldBtn, fmtItalicBtn);
+  formatBubble.setAttribute('aria-label', 'Text formatting');
+  formatBubble.hidden = true;
+  workspace.append(formatBubble);
+
+  const updateFormatBubble = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      formatBubble.hidden = true;
+      return;
+    }
+    const anchorEl = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
+    const focusEl = sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode?.parentElement;
+    const rich = anchorEl?.closest<HTMLElement>('.ed-rich');
+    if (!rich || !blocksEl.contains(rich) || focusEl?.closest('.ed-rich') !== rich) {
+      formatBubble.hidden = true;
+      return;
+    }
+    const rect = sel.getRangeAt(0).getBoundingClientRect();
+    if (!rect.width && !rect.height) {
+      formatBubble.hidden = true;
+      return;
+    }
+    fmtBoldBtn.classList.toggle('active', document.queryCommandState('bold'));
+    fmtItalicBtn.classList.toggle('active', document.queryCommandState('italic'));
+    formatBubble.hidden = false;
+    formatBubble.style.left = `${Math.max(12, Math.min(window.innerWidth - 96, rect.left + rect.width / 2))}px`;
+    formatBubble.style.top = `${Math.max(12, rect.top - 42)}px`;
+  };
+
+  const applyBubbleFormat = (cmd: 'bold' | 'italic') => {
+    const sel = window.getSelection();
+    const anchorEl = sel?.anchorNode instanceof Element ? sel.anchorNode : sel?.anchorNode?.parentElement;
+    const rich = anchorEl?.closest<HTMLElement>('.ed-rich');
+    if (!rich) return;
+    document.execCommand(cmd);
+    rich.dispatchEvent(new Event('input', { bubbles: true }));
+    updateFormatBubble();
+  };
+
+  fmtBoldBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    applyBubbleFormat('bold');
+  });
+  fmtItalicBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    applyBubbleFormat('italic');
+  });
+  document.addEventListener('selectionchange', updateFormatBubble);
+
   // ---- Scroll Spy for Left Contents Rail ----
   const onScroll = () => {
+    formatBubble.hidden = true;
     const topOffset = mainCol.getBoundingClientRect().top + 80;
     let current = '';
     for (const b of note.blocks) {
@@ -2428,6 +2632,7 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
     if (undoState) window.clearTimeout(undoState.timer);
     document.removeEventListener('click', onDocClick);
     document.removeEventListener('keydown', onDocKey);
+    document.removeEventListener('selectionchange', updateFormatBubble);
     window.removeEventListener('pointermove', onPointerMove);
     window.removeEventListener('pointerup', onPointerUp);
     mainCol.removeEventListener('scroll', onScroll);

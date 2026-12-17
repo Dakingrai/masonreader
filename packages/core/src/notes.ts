@@ -436,6 +436,18 @@ function escHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+/**
+ * Safely renders inline bold (`**text**`), italic (`*text*`), and bold+italic (`***text***`)
+ * Markdown to HTML after escaping all raw HTML characters.
+ */
+export function inlineMarkdownToHtml(text: string): string {
+  return escHtml(text)
+    .replace(/\*\*\*([^\s*](?:[\s\S]*?[^\s*])?)\*\*\*/g, '<strong><em>$1</em></strong>')
+    .replace(/\*\*([^\s*](?:[\s\S]*?[^\s*])?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g, '<em>$1</em>')
+    .replace(/\n/g, '<br>');
+}
+
 const CLIP_BG: Record<ClipHighlightColor, string> = {
   yellow: '#FFF1B8',
   green: '#DDF3E2',
@@ -493,7 +505,7 @@ export function noteToDistillHtml(note: NoteDoc, artifactUrls: Record<string, st
       case 'text': {
         const paras = b.text.split(/\n{2,}/).filter((p) => p.trim());
         if (paras.length) {
-          body.push(paras.map((para) => `<p>${escHtml(para.trim()).replace(/\n/g, '<br>')}</p>`).join('') + tagsHtml);
+          body.push(paras.map((para) => `<p>${inlineMarkdownToHtml(para.trim())}</p>`).join('') + tagsHtml);
         }
         break;
       }
@@ -541,7 +553,7 @@ export function noteToDistillHtml(note: NoteDoc, artifactUrls: Record<string, st
       case 'list': {
         const items = b.items.map((x) => x.trim()).filter(Boolean);
         if (!items.length) break;
-        body.push(`<ul>${items.map((x) => `<li>${escHtml(x)}</li>`).join('')}</ul>`);
+        body.push(`<ul>${items.map((x) => `<li>${inlineMarkdownToHtml(x)}</li>`).join('')}</ul>`);
         break;
       }
       case 'figure': {

@@ -1265,6 +1265,77 @@
   line-height: 1.68;
   color: #1e2329;
 }
+.ed-rich {
+  min-height: 24px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: text;
+}
+.ed-rich:empty::before {
+  content: attr(data-placeholder);
+  color: #a0a7b2;
+  pointer-events: none;
+}
+.ed-rich strong,
+.ed-rich b {
+  font-weight: 700;
+}
+.ed-rich em,
+.ed-rich i {
+  font-style: italic;
+}
+.blk-fmt-btn {
+  font-size: 12px;
+  color: #4b5361;
+}
+.format-bubble {
+  position: fixed;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  border: 1px solid #d7dbe2;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: 0 6px 20px rgba(16, 24, 40, 0.14);
+  z-index: 60;
+  font-family: var(--sans);
+}
+.format-bubble[hidden] {
+  display: none;
+}
+.format-bubble-btn {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #2b313a;
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.format-bubble-btn.is-bold {
+  font-weight: 700;
+}
+.format-bubble-btn.is-italic {
+  font-style: italic;
+  font-family: var(--serif);
+  font-size: 14px;
+}
+.format-bubble-btn:hover {
+  background: #f3f4f6;
+  color: var(--ink);
+}
+.format-bubble-btn.active {
+  background: var(--interact-wash);
+  color: #1f3fb0;
+}
 
 /* Clip / Quote block */
 .block-clip {

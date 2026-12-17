@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyNote, formatPaperCitation, nextPaperBadge, noteToDistillHtml, noteToMarkdown, validateNote } from '../src/notes.js';
+import { emptyNote, formatPaperCitation, inlineMarkdownToHtml, nextPaperBadge, noteToDistillHtml, noteToMarkdown, validateNote } from '../src/notes.js';
 
 describe('cross-paper notes core', () => {
   it('creates a valid empty note and assigns sequential paper badges', () => {
@@ -103,5 +103,14 @@ describe('cross-paper notes core', () => {
         title: 'A Very Long Paper Title Without Any Known Authors',
       }),
     ).toBe('A Very Long Paper Title With…');
+  });
+
+  it('renders inline bold and italic Markdown safely to HTML', () => {
+    expect(inlineMarkdownToHtml('This is **bold** and *italic* and ***both***.')).toBe(
+      'This is <strong>bold</strong> and <em>italic</em> and <strong><em>both</em></strong>.',
+    );
+    expect(inlineMarkdownToHtml('a * b * c and <script>alert(1)</script>')).toBe(
+      'a * b * c and &lt;script&gt;alert(1)&lt;/script&gt;',
+    );
   });
 });
