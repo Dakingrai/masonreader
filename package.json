@@ -17,6 +17,7 @@
   "scripts": {
     "dev": "concurrently -k -n server,app -c blue,green \"npm run dev -w @paper-reader/server\" \"npm run dev -w @paper-reader/standalone\"",
     "build": "npm run build -w @paper-reader/reader && npm run build -w @paper-reader/standalone && npm run build -w @paper-reader/server",
+    "build:cf": "npm run build -w @paper-reader/reader && npm run build -w @paper-reader/standalone",
     "start": "npm run build && node packages/server/dist/cli.js serve",
     "test": "vitest run",
     "typecheck": "tsc -p packages/core && tsc -p packages/server --noEmit && tsc -p packages/reader --noEmit && tsc -p apps/standalone --noEmit",

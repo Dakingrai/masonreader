@@ -10,7 +10,7 @@
  */
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { InvalidError } from './library.js';
+import { InvalidError } from './store.js';
 
 export interface ResolvedLink {
   /** Where the PDF itself should be. */
@@ -74,6 +74,8 @@ export interface FetchOptions {
   maxBytes: number;
   /** Allow addresses on this computer and the local network (tests). */
   allowPrivate?: boolean;
+  /** Skip Node DNS lookup (used on Cloudflare Workers where the runtime enforces egress safety). */
+  skipDnsLookup?: boolean;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   resolve?: (host: string) => Promise<string[]>;
@@ -82,7 +84,15 @@ export interface FetchOptions {
 async function assertPublic(url: URL, opts: FetchOptions) {
   if (opts.allowPrivate) return;
   const host = url.hostname.replace(/^\[|\]$/g, '');
-  const addrs = isIP(host) ? [host] : await (opts.resolve ?? (async (h) => (await lookup(h, { all: true })).map((a) => a.address)))(host).catch(() => {
+  if (host.toLowerCase() === 'localhost' || host.toLowerCase().endsWith('.local')) {
+    throw new InvalidError(`${host} is on this computer or a private network; only public links can be added`);
+  }
+  if (isIP(host)) {
+    if (isPrivateAddress(host)) throw new InvalidError(`${host} is on this computer or a private network; only public links can be added`);
+    return;
+  }
+  if (opts.skipDnsLookup) return;
+  const addrs = await (opts.resolve ?? (async (h) => (await lookup(h, { all: true })).map((a) => a.address)))(host).catch(() => {
     throw new InvalidError(`could not find ${host}`);
   });
   if (!addrs.length || addrs.some(isPrivateAddress)) throw new InvalidError(`${host} is on this computer or a private network; only public links can be added`);

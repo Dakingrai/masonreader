@@ -32,18 +32,20 @@
  * come from an allowed origin; otherwise it is refused before any work is done.
  */
 import { fetchPdf } from './fetch-pdf.js';
-import { readFile } from 'node:fs/promises';
-import { extname, join, normalize as normPath, resolve } from 'node:path';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { ConflictError, type AskRequest, type ModelProvider } from '@paper-reader/core';
-import { decodeDataUrl, InvalidError, Library, NotFoundError } from './library.js';
+import { decodeDataUrl, InvalidError, NotFoundError, type CreateNoteOptions, type LibraryStore } from './store.js';
 
 export interface AppOptions {
-  library: Library;
+  library: LibraryStore;
   providers: Record<string, ModelProvider>;
   allowedOrigins: string[];
+  /** Allow requests whose Origin matches the request's own host (used in hosted Workers). */
+  allowSameOrigin?: boolean;
+  /** Skip Node DNS lookups in fetchPdf (used in Cloudflare Workers). */
+  skipDnsLookup?: boolean;
   /** Folder with the built standalone app, served at / when present. */
   staticDir?: string;
   maxUploadBytes?: number;
@@ -67,8 +69,15 @@ const MIME: Record<string, string> = {
   '.map': 'application/json',
 };
 
-function originAllowed(origin: string, allowed: string[]): boolean {
+function originAllowed(origin: string, allowed: string[], reqUrl?: string, allowSameOrigin = false): boolean {
   if (allowed.includes(origin)) return true;
+  if (allowSameOrigin && reqUrl) {
+    try {
+      if (new URL(reqUrl).origin === origin) return true;
+    } catch {
+      /* ignore */
+    }
+  }
   // the standalone app in dev (Vite) and when served by this server
   return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) && allowed.includes('local');
 }
@@ -76,12 +85,13 @@ function originAllowed(origin: string, allowed: string[]): boolean {
 export function createApp(opts: AppOptions): Hono {
   const { library, providers } = opts;
   const allowed = opts.allowedOrigins;
+  const allowSameOrigin = Boolean(opts.allowSameOrigin);
   const maxUpload = opts.maxUploadBytes ?? 200 * 1024 * 1024;
   const app = new Hono();
 
   app.use('/api/*', async (c, next) => {
     const origin = c.req.header('origin');
-    if (origin && !originAllowed(origin, allowed)) {
+    if (origin && !originAllowed(origin, allowed, c.req.url, allowSameOrigin)) {
       return c.json({ error: `origin ${origin} is not allowed; add it to PAPER_READER_ALLOWED_ORIGINS` }, 403);
     }
     await next();
@@ -89,7 +99,7 @@ export function createApp(opts: AppOptions): Hono {
   app.use(
     '/api/*',
     cors({
-      origin: (origin) => (originAllowed(origin, allowed) ? origin : null),
+      origin: (origin, c) => (originAllowed(origin, allowed, c.req.url, allowSameOrigin) ? origin : null),
       allowHeaders: ['Content-Type', 'If-Match', 'X-Filename', 'X-Title', 'X-Source-Url'],
       exposeHeaders: ['ETag', 'X-Board-Artifacts'],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -129,7 +139,11 @@ export function createApp(opts: AppOptions): Hono {
   app.post('/api/papers/from-url', async (c) => {
     const body = (await c.req.json().catch(() => null)) as { url?: unknown } | null;
     if (!body || typeof body.url !== 'string') throw new InvalidError('send { "url": "…" }');
-    const { bytes, filename, sourceUrl } = await fetchPdf(body.url, { maxBytes: maxUpload, ...(opts.allowPrivateLinks ? { allowPrivate: true } : {}) });
+    const { bytes, filename, sourceUrl } = await fetchPdf(body.url, {
+      maxBytes: maxUpload,
+      ...(opts.allowPrivateLinks ? { allowPrivate: true } : {}),
+      ...(opts.skipDnsLookup ? { skipDnsLookup: true } : {}),
+    });
     const { meta, created } = await library.addPdf(bytes, filename, { sourceUrl });
     return c.json(meta, created ? 201 : 200);
   });
@@ -162,8 +176,8 @@ export function createApp(opts: AppOptions): Hono {
 
   app.get('/api/papers/:slug/pdf', async (c) => {
     const slug = c.req.param('slug');
-    if (!(await library.meta(slug))) throw new NotFoundError('paper');
-    const bytes = await readFile(library.pdfPath(slug));
+    const bytes = await library.loadPdf(slug);
+    if (!bytes) throw new NotFoundError('paper');
     return c.body(bytes, 200, { 'Content-Type': 'application/pdf', 'Cache-Control': 'no-cache' });
   });
 
@@ -244,7 +258,7 @@ export function createApp(opts: AppOptions): Hono {
   app.post('/api/notes', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new InvalidError('body must be a JSON object');
-    const { note, etag } = await library.createNote(body as Parameters<Library['createNote']>[0]);
+    const { note, etag } = await library.createNote(body as CreateNoteOptions);
     c.header('ETag', `"${etag}"`);
     return c.json(note, 201);
   });
@@ -364,8 +378,13 @@ export function createApp(opts: AppOptions): Hono {
   });
 
   if (opts.staticDir) {
-    const root = resolve(opts.staticDir);
+    const staticDir = opts.staticDir;
     app.get('*', async (c) => {
+      const [{ readFile }, { extname, join, normalize: normPath, resolve }] = await Promise.all([
+        import('node:fs/promises'),
+        import('node:path'),
+      ]);
+      const root = resolve(staticDir);
       const url = new URL(c.req.url);
       let rel = decodeURIComponent(url.pathname);
       if (rel.endsWith('/')) rel += 'index.html';
