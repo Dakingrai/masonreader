@@ -109,6 +109,10 @@ export function TextLayers({
           wrap.style.height = `${size.height}px`;
           const layer = document.createElement('div');
           layer.className = 'textLayer';
+          if (size.trimLeft) {
+            layer.style.left = `${-size.trimLeft}px`;
+            layer.style.right = 'auto';
+          }
           layer.addEventListener('pointerdown', () => layer.classList.add('selecting'));
           wrap.append(layer);
           root.append(wrap);
@@ -191,7 +195,7 @@ export function TextLayers({
           quote: describeQuote(l.text, start, end),
           start,
           end,
-          normRects: rectsFromRange(range, l.layer),
+          normRects: rectsFromRange(range, l.wrap),
           anchor: { x: last.left - box.left, y: last.bottom - box.top },
         });
       }, 0);

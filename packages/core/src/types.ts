@@ -133,6 +133,12 @@ export interface PaperMeta {
   readingSeconds?: number;
   /** When the paper was last actively read (ISO 8601 timestamp). */
   lastReadAt?: string;
+  /** Reading progress state on the library homepage (defaults to 'unread' when unset). */
+  status?: ReadingStatus;
+  /** User-defined custom tags for grouping and filtering papers. */
+  tags?: string[];
 }
 
-export type PaperField = 'title' | 'authors' | 'affiliation' | 'sourceUrl' | 'published' | 'venue';
+export type ReadingStatus = 'unread' | 'reading' | 'read';
+
+export type PaperField = 'title' | 'authors' | 'affiliation' | 'sourceUrl' | 'published' | 'venue' | 'status' | 'tags';

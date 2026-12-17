@@ -5,11 +5,20 @@
 // Excalidraw loads its fonts from here (served by this app, see vite.config.ts) before its CDN.
 (window as Window & { EXCALIDRAW_ASSET_PATH?: string }).EXCALIDRAW_ASSET_PATH = '/excalidraw/';
 import '@paper-reader/reader';
-import type { PaperMeta } from '@paper-reader/core';
+import type { PaperMeta, ReadingStatus } from '@paper-reader/core';
+import { showNoteView } from './note-view.js';
+import { showNotesIndex } from './notes-index.js';
 
 const main = document.getElementById('main')!;
 const crumb = document.getElementById('crumb')!;
 const serverEl = document.getElementById('server')!;
+
+function setActiveNav(section: 'papers' | 'notes') {
+  for (const link of document.querySelectorAll<HTMLAnchorElement>('.site-nav a[data-nav]')) {
+    if (link.dataset.nav === section) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...kids: (Node | string)[]): HTMLElementTagNameMap[K] {
   const e = Object.assign(document.createElement(tag), props);
@@ -63,9 +72,33 @@ function hostOf(url: string) {
   }
 }
 
-/** One paper in the list: its title, then authors · institution · link · date. */
-function paperRow(p: PaperMeta): HTMLLIElement {
+const STATUS_ORDER: ReadingStatus[] = ['unread', 'reading', 'read'];
+const STATUS_LABEL: Record<ReadingStatus, string> = { unread: 'Unread', reading: 'Reading', read: 'Read' };
+
+function statusOf(meta: PaperMeta): ReadingStatus {
+  return meta.status ?? 'unread';
+}
+
+interface PaperRowCallbacks {
+  onUpdated: (next: PaperMeta) => void;
+  onSelectTag: (tag: string) => void;
+}
+
+/** One paper in the list: its title, metadata, reading status pill, and custom tags. */
+function paperRow(p: PaperMeta, cbs: PaperRowCallbacks): HTMLLIElement {
   const li = el('li', { className: 'paper' });
+  let addingTag = false;
+
+  const patchPaper = async (slug: string, patch: Record<string, unknown>): Promise<PaperMeta | null> => {
+    const res = await fetch(`/api/papers/${encodeURIComponent(slug)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }).catch(() => null);
+    if (!res?.ok) return null;
+    return (await res.json()) as PaperMeta;
+  };
+
   const show = (meta: PaperMeta) => {
     const bits: (Node | string)[] = [];
     if (meta.authors?.length) bits.push(el('span', { textContent: fmtAuthors(meta.authors), title: meta.authors.join(', ') }));
@@ -85,10 +118,96 @@ function paperRow(p: PaperMeta): HTMLLIElement {
     }
     const line = el('p', { className: 'm' });
     bits.forEach((b, i) => line.append(...(i ? [el('span', { className: 'dot', textContent: '·', ariaHidden: 'true' }), b] : [b])));
+
+    // Status pill (click to cycle Unread -> Reading -> Read) + custom tags + inline "+ tag"
+    const curStatus = statusOf(meta);
+    const statusBtn = el('button', {
+      type: 'button',
+      className: `paper-status ${curStatus}`,
+      textContent: STATUS_LABEL[curStatus],
+      title: 'Click to change reading status (Unread → Reading → Read)',
+    });
+    statusBtn.addEventListener('click', async () => {
+      const nextStatus = STATUS_ORDER[(STATUS_ORDER.indexOf(curStatus) + 1) % STATUS_ORDER.length]!;
+      statusBtn.disabled = true;
+      const updated = await patchPaper(meta.slug, { status: nextStatus });
+      if (updated) cbs.onUpdated(updated);
+      else statusBtn.disabled = false;
+    });
+
+    const tagsRow = el('div', { className: 'paper-tags-row' }, statusBtn);
+    for (const tag of meta.tags ?? []) {
+      const tagBtn = el('button', {
+        type: 'button',
+        className: 'paper-tag-name',
+        textContent: tag,
+        title: `Filter by "${tag}"`,
+      });
+      tagBtn.addEventListener('click', () => cbs.onSelectTag(tag));
+      const rmBtn = el('button', {
+        type: 'button',
+        className: 'paper-tag-rm',
+        textContent: '×',
+        title: `Remove "${tag}"`,
+      });
+      rmBtn.addEventListener('click', async () => {
+        const nextTags = (meta.tags ?? []).filter((t) => t !== tag);
+        const updated = await patchPaper(meta.slug, { tags: nextTags });
+        if (updated) cbs.onUpdated(updated);
+      });
+      tagsRow.append(el('span', { className: 'paper-tag' }, tagBtn, rmBtn));
+    }
+
+    if (addingTag) {
+      const tagInput = el('input', {
+        type: 'text',
+        className: 'paper-tag-input',
+        placeholder: 'Add tag…',
+        maxLength: 40,
+      });
+      tagInput.setAttribute('list', 'library-tags-datalist');
+      tagInput.setAttribute('aria-label', `Add tag to ${meta.title}`);
+      let committed = false;
+      const commit = async () => {
+        if (committed) return;
+        committed = true;
+        const raw = tagInput.value.replace(/^#+/, '').trim();
+        addingTag = false;
+        if (!raw) {
+          show(meta);
+          return;
+        }
+        const nextTags = [...(meta.tags ?? []), ...raw.split(/\s*,\s*/).filter(Boolean)];
+        const updated = await patchPaper(meta.slug, { tags: nextTags });
+        if (updated) cbs.onUpdated(updated);
+        else show(meta);
+      };
+      tagInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ',') {
+          e.preventDefault();
+          void commit();
+        } else if (e.key === 'Escape') {
+          committed = true;
+          addingTag = false;
+          show(meta);
+        }
+      });
+      tagInput.addEventListener('blur', () => void commit());
+      tagsRow.append(tagInput);
+      requestAnimationFrame(() => tagInput.focus());
+    } else {
+      const addBtn = el('button', { type: 'button', className: 'paper-tag-add', textContent: '+ tag' });
+      addBtn.addEventListener('click', () => {
+        addingTag = true;
+        show(meta);
+      });
+      tagsRow.append(addBtn);
+    }
+
     const edit = el('button', { type: 'button', className: 'edit', textContent: 'Edit' });
     edit.setAttribute('aria-label', `Edit the details of ${meta.title}`);
     edit.addEventListener('click', () => editRow(meta));
-    li.replaceChildren(el('a', { className: 't', href: `?paper=${encodeURIComponent(meta.slug)}`, textContent: meta.title }), line, edit);
+    li.replaceChildren(el('a', { className: 't', href: `?paper=${encodeURIComponent(meta.slug)}`, textContent: meta.title }), line, tagsRow, edit);
   };
 
   const editRow = (meta: PaperMeta) => {
@@ -102,18 +221,56 @@ function paperRow(p: PaperMeta): HTMLLIElement {
     const venue = field('Venue', meta.venue ?? '', { placeholder: 'ICLR 2026, Findings of EMNLP 2025, …' });
     const url = field('Link', meta.sourceUrl ?? '', { placeholder: 'https://arxiv.org/abs/…' });
     const date = field('Date', meta.published ?? '', { placeholder: '2026-11' });
+    const statusSel = el(
+      'select',
+      {},
+      ...STATUS_ORDER.map((s) => el('option', { value: s, textContent: STATUS_LABEL[s], selected: statusOf(meta) === s })),
+    );
+    const statusFieldRow = el('label', {}, el('span', { textContent: 'Status' }), statusSel);
+    const tags = field('Tags', (meta.tags ?? []).join(', '), { placeholder: 'Comma-separated, e.g. steering, safety' });
     const err = el('p', { className: 'err' });
     err.setAttribute('role', 'alert');
     const save = el('button', { type: 'submit', className: 'primary', textContent: 'Save' });
     const cancel = el('button', { type: 'button', textContent: 'Cancel' });
-    const form = el('form', { className: 'edit-form' }, title.row, authors.row, aff.row, venue.row, url.row, date.row, err, el('div', { className: 'actions' }, save, cancel));
+    const form = el(
+      'form',
+      { className: 'edit-form' },
+      title.row,
+      authors.row,
+      aff.row,
+      venue.row,
+      url.row,
+      date.row,
+      statusFieldRow,
+      tags.row,
+      err,
+      el('div', { className: 'actions' }, save, cancel),
+    );
     cancel.addEventListener('click', () => show(meta));
     form.addEventListener('keydown', (e) => e.key === 'Escape' && show(meta));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       // send only what changed, so the rest can still be filled in from the PDF
-      const was = { title: meta.title, authors: (meta.authors ?? []).join(', '), affiliation: meta.affiliation ?? '', venue: meta.venue ?? '', sourceUrl: meta.sourceUrl ?? '', published: meta.published ?? '' };
-      const now = { title: title.input.value, authors: authors.input.value, affiliation: aff.input.value, venue: venue.input.value, sourceUrl: url.input.value, published: date.input.value.trim() };
+      const was = {
+        title: meta.title,
+        authors: (meta.authors ?? []).join(', '),
+        affiliation: meta.affiliation ?? '',
+        venue: meta.venue ?? '',
+        sourceUrl: meta.sourceUrl ?? '',
+        published: meta.published ?? '',
+        status: statusOf(meta),
+        tags: (meta.tags ?? []).join(', '),
+      };
+      const now = {
+        title: title.input.value,
+        authors: authors.input.value,
+        affiliation: aff.input.value,
+        venue: venue.input.value,
+        sourceUrl: url.input.value,
+        published: date.input.value.trim(),
+        status: statusSel.value,
+        tags: tags.input.value,
+      };
       const patch = Object.fromEntries(Object.entries(now).filter(([k, v]) => v.trim() !== was[k as keyof typeof was].trim()));
       if (!Object.keys(patch).length) return show(meta);
       save.disabled = true;
@@ -122,13 +279,13 @@ function paperRow(p: PaperMeta): HTMLLIElement {
       save.disabled = false;
       if (!res?.ok) {
         err.textContent = body?.error ?? 'Could not save. Is the server running?';
-        // back to the field that was refused (Save lost the focus while it was disabled)
-        const inputs = { title, authors, affiliation: aff, venue, sourceUrl: url, published: date } as const;
-        const bad = (Object.keys(patch) as (keyof typeof inputs)[]).find((k) => (body?.error ?? '').includes(k === 'published' ? 'date' : k === 'sourceUrl' ? 'link' : k));
-        inputs[bad ?? (Object.keys(patch)[0] as keyof typeof inputs)].input.focus();
+        const inputs = { title, authors, affiliation: aff, venue, sourceUrl: url, published: date, tags } as const;
+        const bad = (Object.keys(patch) as (keyof typeof inputs)[]).find((k) => k in inputs && (body?.error ?? '').includes(k === 'published' ? 'date' : k === 'sourceUrl' ? 'link' : k));
+        const target = inputs[bad ?? 'title'];
+        target.input.focus();
         return;
       }
-      show(body as PaperMeta);
+      cbs.onUpdated(body as PaperMeta);
     });
     li.replaceChildren(form);
     title.input.focus();
@@ -190,7 +347,186 @@ async function showLibrary() {
     el('span', { className: 'hint', textContent: 'You can also drop PDFs, or a link from another tab, here.' }),
     input,
   );
-  const list = el('ul', { className: 'papers' });
+  const filterBar = el('div', { className: 'library-filters' });
+  const listWrap = el('div', { className: 'papers-wrap' });
+  const tagDatalist = el('datalist', { id: 'library-tags-datalist' });
+
+  let allPapers: PaperMeta[] = [];
+  let statusFilter: 'all' | ReadingStatus = 'all';
+  let tagFilter: string | null = null;
+  let groupByTag = false;
+  const collapsedGroups = new Set<string>();
+
+  const rowCbs: PaperRowCallbacks = {
+    onUpdated: (next) => {
+      allPapers = allPapers.map((p) => (p.slug === next.slug ? next : p));
+      renderLibraryList();
+    },
+    onSelectTag: (tag) => {
+      tagFilter = tagFilter?.toLowerCase() === tag.toLowerCase() ? null : tag;
+      renderLibraryList();
+    },
+  };
+
+  function renderLibraryList() {
+    // Collect tag counts across all papers (case-insensitive grouping, preserving first casing)
+    const tagMap = new Map<string, { name: string; count: number }>();
+    const counts: Record<'all' | ReadingStatus, number> = { all: allPapers.length, unread: 0, reading: 0, read: 0 };
+    for (const p of allPapers) {
+      counts[statusOf(p)] += 1;
+      for (const t of p.tags ?? []) {
+        const key = t.toLowerCase();
+        const entry = tagMap.get(key);
+        if (entry) entry.count += 1;
+        else tagMap.set(key, { name: t, count: 1 });
+      }
+    }
+    const sortedTags = [...tagMap.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    tagDatalist.replaceChildren(...sortedTags.map((t) => el('option', { value: t.name })));
+
+    if (tagFilter && !tagMap.has(tagFilter.toLowerCase())) tagFilter = null;
+
+    // Status tabs + Group by tag toggle
+    const statusRow = el('div', { className: 'status-filter-row' });
+    const statusOptions: { id: 'all' | ReadingStatus; label: string }[] = [
+      { id: 'all', label: 'All' },
+      { id: 'unread', label: 'Unread' },
+      { id: 'reading', label: 'Reading' },
+      { id: 'read', label: 'Read' },
+    ];
+    for (const opt of statusOptions) {
+      const btn = el(
+        'button',
+        { type: 'button', className: `filter-tab${statusFilter === opt.id ? ' active' : ''}` },
+        el('span', { textContent: opt.label }),
+        el('span', { className: 'filter-count', textContent: String(counts[opt.id]) }),
+      );
+      btn.addEventListener('click', () => {
+        statusFilter = opt.id;
+        renderLibraryList();
+      });
+      statusRow.append(btn);
+    }
+
+    const groupBtn = el('button', {
+      type: 'button',
+      className: `group-toggle-btn${groupByTag ? ' active' : ''}`,
+      textContent: 'Group by tag',
+    });
+    groupBtn.setAttribute('aria-pressed', String(groupByTag));
+    groupBtn.addEventListener('click', () => {
+      groupByTag = !groupByTag;
+      renderLibraryList();
+    });
+    statusRow.append(el('span', { className: 'filter-spacer' }), groupBtn);
+
+    const filterKids: Node[] = [statusRow];
+    if (sortedTags.length) {
+      const tagsRow = el('div', { className: 'tag-filter-row' });
+      const allTagsBtn = el('button', {
+        type: 'button',
+        className: `tag-filter-pill${tagFilter === null ? ' active' : ''}`,
+        textContent: 'All tags',
+      });
+      allTagsBtn.addEventListener('click', () => {
+        tagFilter = null;
+        renderLibraryList();
+      });
+      tagsRow.append(allTagsBtn);
+
+      for (const t of sortedTags) {
+        const active = tagFilter?.toLowerCase() === t.name.toLowerCase();
+        const pill = el(
+          'button',
+          { type: 'button', className: `tag-filter-pill${active ? ' active' : ''}` },
+          el('span', { textContent: t.name }),
+          el('span', { className: 'filter-count', textContent: String(t.count) }),
+        );
+        pill.addEventListener('click', () => {
+          tagFilter = active ? null : t.name;
+          renderLibraryList();
+        });
+        tagsRow.append(pill);
+      }
+      filterKids.push(tagsRow);
+    }
+    filterBar.hidden = allPapers.length === 0;
+    filterBar.replaceChildren(...filterKids);
+
+    // Filter papers
+    const filtered = allPapers.filter((p) => {
+      if (statusFilter !== 'all' && statusOf(p) !== statusFilter) return false;
+      if (tagFilter && !(p.tags ?? []).some((t) => t.toLowerCase() === tagFilter!.toLowerCase())) return false;
+      return true;
+    });
+
+    if (!filtered.length) {
+      if (!allPapers.length) {
+        listWrap.replaceChildren();
+      } else {
+        const clearBtn = el('button', { type: 'button', className: 'clear-filters-btn', textContent: 'Show all papers' });
+        clearBtn.addEventListener('click', () => {
+          statusFilter = 'all';
+          tagFilter = null;
+          renderLibraryList();
+        });
+        listWrap.replaceChildren(
+          el('div', { className: 'papers-empty' }, el('span', { textContent: 'No papers match the current filter.' }), clearBtn),
+        );
+      }
+      return;
+    }
+
+    if (!groupByTag) {
+      listWrap.replaceChildren(el('ul', { className: 'papers' }, ...filtered.map((p) => paperRow(p, rowCbs))));
+      return;
+    }
+
+    // Grouped by custom tag
+    const groups = new Map<string, { label: string; papers: PaperMeta[] }>();
+    const untagged: PaperMeta[] = [];
+    for (const p of filtered) {
+      const pTags = p.tags ?? [];
+      if (!pTags.length) {
+        untagged.push(p);
+      } else {
+        for (const t of pTags) {
+          if (tagFilter && t.toLowerCase() !== tagFilter.toLowerCase()) continue;
+          const key = t.toLowerCase();
+          const g = groups.get(key);
+          if (g) g.papers.push(p);
+          else groups.set(key, { label: t, papers: [p] });
+        }
+      }
+    }
+
+    const orderedGroups = [...groups.entries()].sort((a, b) => b[1].papers.length - a[1].papers.length || a[1].label.localeCompare(b[1].label));
+    if (untagged.length) orderedGroups.push(['__untagged__', { label: 'Untagged', papers: untagged }]);
+
+    const sections = orderedGroups.map(([key, g]) => {
+      const isCollapsed = collapsedGroups.has(key);
+      const headingBtn = el(
+        'button',
+        { type: 'button', className: 'tag-group-heading' },
+        el('span', { className: 'tag-group-caret', textContent: isCollapsed ? '▸' : '▾' }),
+        el('span', { textContent: g.label }),
+        el('span', { className: 'filter-count', textContent: String(g.papers.length) }),
+      );
+      headingBtn.setAttribute('aria-expanded', String(!isCollapsed));
+      headingBtn.addEventListener('click', () => {
+        if (collapsedGroups.has(key)) collapsedGroups.delete(key);
+        else collapsedGroups.add(key);
+        renderLibraryList();
+      });
+      return el(
+        'section',
+        { className: 'tag-group' },
+        headingBtn,
+        ...(isCollapsed ? [] : [el('ul', { className: 'papers' }, ...g.papers.map((p) => paperRow(p, rowCbs)))]),
+      );
+    });
+    listWrap.replaceChildren(...sections);
+  }
 
   const addFromLink = async (link: string) => {
     linkAdd.disabled = linkInput.disabled = pick.disabled = true;
@@ -232,10 +568,10 @@ async function showLibrary() {
   });
 
   async function refresh() {
-    const papers: PaperMeta[] = await fetch('/api/papers')
+    allPapers = await fetch('/api/papers')
       .then((r) => r.json())
       .catch(() => []);
-    list.replaceChildren(...papers.map((p) => paperRow(p)));
+    renderLibraryList();
   }
 
   main.replaceChildren(
@@ -246,7 +582,9 @@ async function showLibrary() {
       el('p', { className: 'lede', textContent: 'Add a paper, from your computer or a link, to open it on a board: highlight it, write and draw around its pages, and ask Claude about any part of it. Everything is saved to your library folder.' }),
       drop,
       msg,
-      list,
+      filterBar,
+      listWrap,
+      tagDatalist,
     ),
   );
   await refresh();
@@ -271,6 +609,21 @@ function showReader(slug: string) {
 }
 
 void checkServer();
-const slug = new URLSearchParams(location.search).get('paper');
-if (slug) showReader(slug);
-else void showLibrary();
+const params = new URLSearchParams(location.search);
+const slug = params.get('paper');
+const noteSlug = params.get('note');
+const view = params.get('view');
+
+if (noteSlug) {
+  setActiveNav('notes');
+  void showNoteView(main, crumb, noteSlug);
+} else if (view === 'notes') {
+  setActiveNav('notes');
+  void showNotesIndex(main, crumb);
+} else if (slug) {
+  setActiveNav('papers');
+  showReader(slug);
+} else {
+  setActiveNav('papers');
+  void showLibrary();
+}

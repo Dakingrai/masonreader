@@ -392,3 +392,35 @@ describe('prompt for the board', () => {
     expect(content.map((b) => b.type)).toEqual(['image', 'text']);
   });
 });
+
+describe('reading status and custom tags', () => {
+  it('saves, deduplicates, and validates reading status and tags on PATCH', async () => {
+    await upload('tagged.pdf');
+    const res = await app.request('/api/papers/tagged', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'reading', tags: ['#steering', 'Safety', 'steering', '  peft  '] }),
+    });
+    expect(res.status).toBe(200);
+    const updated = await json(res);
+    expect(updated.status).toBe('reading');
+    expect(updated.tags).toEqual(['steering', 'Safety', 'peft']);
+
+    const bad = await app.request('/api/papers/tagged', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'archived' }),
+    });
+    expect(bad.status).toBe(400);
+
+    const cleared = await app.request('/api/papers/tagged', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'read', tags: [] }),
+    });
+    expect(cleared.status).toBe(200);
+    const body = await json(cleared);
+    expect(body.status).toBe('read');
+    expect(body.tags).toBeUndefined();
+  });
+});

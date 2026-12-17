@@ -158,8 +158,6 @@ export const BOARD_STYLES = /* css */ `
 .board-bar .muted { color: var(--_ink-2); font-size: 12px; }
 .board-bar .status[data-kind="error"] { color: #b42318; }
 .board-bar select { height: 28px; border: 1px solid var(--_line); border-radius: 6px; background: var(--_bg); }
-.ask-btn { height: 34px; padding: 0 14px; border: 0; border-radius: 8px; background: var(--_accent); color: #fff; font-weight: 600; font-size: 13px; }
-.ask-btn:disabled { background: var(--_line); color: var(--_ink-2); cursor: default; }
 .board-main { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; }
 .board-main.with-notes { grid-template-columns: minmax(0, 1fr) var(--pr-rail-width, 320px); }
 .board-canvas { position: relative; min-height: 0; }
@@ -193,14 +191,6 @@ export const BOARD_STYLES = /* css */ `
 .ask-head .close { width: 32px; height: 32px; border: 0; border-radius: 6px; background: transparent; font-size: 20px; line-height: 1; color: var(--_ink-2); }
 .ask-head .close:hover { background: var(--_sunk); }
 .ask-panel .chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.ask-panel .answer { white-space: pre-wrap; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
-.ask-panel .answer.pending::after { content: '▍'; animation: blink 1s steps(2) infinite; color: var(--_accent); }
-.ask-panel .error { color: #b42318; font-size: 13px; }
-.ask-panel .muted { color: var(--_ink-2); font-size: 12px; }
-.ask-panel .models { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; font-size: 12px; color: var(--_ink-2); }
-.ask-panel .models label { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--_line); border-radius: 6px; cursor: pointer; }
-.ask-panel .models label:has(input:checked) { border-color: var(--_accent); background: var(--_accent-wash); color: var(--_ink); font-weight: 600; }
-.ask-panel .models input { margin: 0; }
 .ask-panel .chip.primary { background: var(--_mark); border-color: transparent; font-weight: 600; }
 .ask-panel .swatch { width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--_line); align-self: center; }
 .ask-panel .swatch.red { background: #ff8787; }
@@ -211,10 +201,6 @@ export const BOARD_STYLES = /* css */ `
 .ask-panel .note-row textarea { flex: 1; min-width: 0; resize: vertical; border: 1px solid var(--_line); border-radius: 8px; padding: 6px 8px; background: #fffbe6; font-size: 13px; line-height: 1.45; }
 .ask-panel .note-row button { height: 34px; padding: 0 12px; border: 1px solid #f08c00; border-radius: 8px; background: #fff3bf; font-size: 13px; font-weight: 600; }
 .ask-panel .note-row button:disabled { opacity: 0.5; cursor: default; }
-
-.seg { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--_line); border-radius: 8px; }
-.seg button { height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; font-size: 13px; color: var(--_ink-2); }
-.seg button.on { background: var(--_accent-wash); color: var(--_ink); font-weight: 600; }
 
 /* text over the board's pages: invisible, selectable, follows the board's pan and zoom */
 /* the PDF's links: a pointer over them, a preview of where they go, a flash where they land, and Back */
@@ -235,11 +221,19 @@ export const BOARD_STYLES = /* css */ `
 .link-url { font-size: 12px; overflow-wrap: anywhere; color: #1971c2; }
 .link-hint { font-size: 11px; color: #5b6370; }
 .link-back {
-  position: absolute; left: 50%; bottom: 72px; translate: -50% 0; height: 34px; padding: 0 14px; pointer-events: auto;
-  border: 1px solid #e3e5e8; border-radius: 17px; background: #fff; box-shadow: 0 4px 14px rgba(16, 24, 40, 0.14);
-  font: inherit; font-size: 13px; font-weight: 600; color: #16191d; cursor: pointer;
+  position: absolute; left: 50%; bottom: 72px; translate: -50% 0; height: 42px; padding: 0 20px; pointer-events: auto;
+  border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 21px;
+  background: rgba(47, 91, 234, 0.6); background: color-mix(in srgb, var(--_accent) 60%, transparent);
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 6px 20px rgba(47, 91, 234, 0.3), 0 2px 6px rgba(16, 24, 40, 0.14);
+  font: inherit; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; color: #fff; cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
-.link-back:hover { background: #f4f6f8; }
+.link-back:hover {
+  background: var(--_accent);
+  box-shadow: 0 8px 24px rgba(47, 91, 234, 0.38), 0 2px 8px rgba(16, 24, 40, 0.18);
+  transform: translateY(-1px);
+}
 
 /* cards beside the pages: drawn over their Excalidraw rectangles, letting clicks through except on their controls */
 .card-layer { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
@@ -274,7 +268,7 @@ export const BOARD_STYLES = /* css */ `
 .card-note textarea::placeholder { color: #9bb9d9; }
 .card-note textarea:focus { background: rgba(25, 113, 194, 0.06); }
 .text-overlay { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
-.text-overlay .page-text { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
+.text-overlay .page-text { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; overflow: hidden; }
 .text-overlay.active .page-text { pointer-events: auto; }
 .text-overlay:not(.active) .textLayer :is(span, br) { pointer-events: none; }
 `;

@@ -17,6 +17,15 @@
  *   GET    /api/papers/:slug/artifacts       list media artifacts saved for this paper
  *   GET    /api/papers/:slug/artifacts/:id   one media artifact's raw bytes
  *   PUT    /api/papers/:slug/artifacts/:id   save one media artifact into <slug>/artifacts/
+ *   GET    /api/notes                        list cross-paper synthesis notes
+ *   POST   /api/notes                        create a note
+ *   GET    /api/notes/:slug                  load one note (ETag header)
+ *   PUT    /api/notes/:slug                  save one note (If-Match header)
+ *   DELETE /api/notes/:slug                  delete one note
+ *   GET    /api/notes/:slug/board            load the note's Excalidraw board (ETag header)
+ *   PUT    /api/notes/:slug/board            save the note's Excalidraw board (If-Match header)
+ *   GET    /api/notes/:slug/artifacts/:id    load one note artifact's raw bytes
+ *   PUT    /api/notes/:slug/artifacts/:id    save one note artifact into _notes/<slug>/artifacts/
  *   POST   /api/ask                          stream an answer (server-sent events of AskEvent)
  *
  * Browsers on other sites can reach localhost, so every request that carries an Origin header must
@@ -83,7 +92,7 @@ export function createApp(opts: AppOptions): Hono {
       origin: (origin) => (originAllowed(origin, allowed) ? origin : null),
       allowHeaders: ['Content-Type', 'If-Match', 'X-Filename', 'X-Title', 'X-Source-Url'],
       exposeHeaders: ['ETag', 'X-Board-Artifacts'],
-      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'OPTIONS'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       maxAge: 600,
     }),
   );
@@ -228,6 +237,90 @@ export function createApp(opts: AppOptions): Hono {
     }
     const bytes = new Uint8Array(await c.req.arrayBuffer());
     return c.json(await library.saveArtifact(slug, id, bytes, ct || 'application/octet-stream'));
+  });
+
+  app.get('/api/notes', async (c) => c.json(await library.listNotes()));
+
+  app.post('/api/notes', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new InvalidError('body must be a JSON object');
+    const { note, etag } = await library.createNote(body as Parameters<Library['createNote']>[0]);
+    c.header('ETag', `"${etag}"`);
+    return c.json(note, 201);
+  });
+
+  app.get('/api/notes/:slug', async (c) => {
+    const { note, etag } = await library.loadNote(c.req.param('slug'));
+    c.header('ETag', `"${etag}"`);
+    return c.json(note);
+  });
+
+  app.put('/api/notes/:slug', async (c) => {
+    const ifMatch = c.req.header('if-match');
+    const tag = ifMatch ? ifMatch.replace(/^W\//, '').replace(/"/g, '') : null;
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new InvalidError('body is not JSON');
+    }
+    const { note, etag } = await library.saveNote(c.req.param('slug'), body, tag === 'none' ? null : tag);
+    c.header('ETag', `"${etag}"`);
+    return c.json(note);
+  });
+
+  app.delete('/api/notes/:slug', async (c) => {
+    await library.deleteNote(c.req.param('slug'));
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/notes/:slug/board', async (c) => {
+    const { board, etag, storedArtifacts } = await library.loadNoteBoard(c.req.param('slug'));
+    c.header('ETag', etag ? `"${etag}"` : '"none"');
+    if (storedArtifacts.length) c.header('X-Board-Artifacts', storedArtifacts.join(','));
+    return c.json(board);
+  });
+
+  app.put('/api/notes/:slug/board', async (c) => {
+    const ifMatch = c.req.header('if-match');
+    if (!ifMatch) return c.json({ error: 'If-Match header is required' }, 428);
+    if (Number(c.req.header('content-length') ?? 0) > MAX_BOARD_BYTES) throw new InvalidError('board is larger than 50 MB');
+    const tag = ifMatch.replace(/^W\//, '').replace(/"/g, '');
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new InvalidError('body is not JSON');
+    }
+    const { etag, storedArtifacts } = await library.saveNoteBoard(c.req.param('slug'), body, tag === 'none' ? null : tag);
+    c.header('ETag', `"${etag}"`);
+    if (storedArtifacts.length) c.header('X-Board-Artifacts', storedArtifacts.join(','));
+    return c.json({ ok: true, storedArtifacts });
+  });
+
+  app.get('/api/notes/:slug/artifacts/:id', async (c) => {
+    const art = await library.loadNoteArtifact(c.req.param('slug'), c.req.param('id'));
+    if (!art) throw new NotFoundError('artifact');
+    return c.body(art.data, 200, {
+      'Content-Type': art.mimeType,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+    });
+  });
+
+  app.put('/api/notes/:slug/artifacts/:id', async (c) => {
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    const ct = (c.req.header('content-type') ?? '').toLowerCase();
+    if (ct.startsWith('application/json')) {
+      const body = (await c.req.json().catch(() => null)) as { dataURL?: unknown; mimeType?: unknown } | null;
+      if (!body || typeof body.dataURL !== 'string') throw new InvalidError('send { "dataURL": "data:…" }');
+      const decoded = decodeDataUrl(body.dataURL);
+      if (!decoded) throw new InvalidError('dataURL is not a valid data: URL');
+      const mime = typeof body.mimeType === 'string' && body.mimeType ? body.mimeType : decoded.mimeType;
+      return c.json(await library.saveNoteArtifact(slug, id, decoded.bytes, mime));
+    }
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    return c.json(await library.saveNoteArtifact(slug, id, bytes, ct || 'application/octet-stream'));
   });
 
   app.post('/api/ask', async (c) => {

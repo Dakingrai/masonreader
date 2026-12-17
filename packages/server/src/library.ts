@@ -17,18 +17,26 @@
 import { DETAILS_VERSION, enrichDetails, mergeDetails, readDetails } from './details.js';
 import type { ArxivListing } from './venue.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import {
   BOARD_PAGE_FILE_PREFIX,
   ConflictError,
   emptyDoc,
+  emptyNote,
   isValidSlug,
+  noteToMarkdown,
   slugify,
+  summarizeNote,
   validateBoard,
   validateDoc,
+  validateNote,
   type AnnotationDoc,
   type BoardDoc,
+  type NoteBlock,
+  type NoteDoc,
+  type NotePaperLink,
+  type NoteSummary,
   type PaperMeta,
 } from '@paper-reader/core';
 
@@ -394,6 +402,38 @@ export class Library {
         else delete next.published;
         edited.add('published');
       }
+      if ('status' in patch) {
+        if (patch.status === null || patch.status === '') {
+          delete next.status;
+        } else if (patch.status === 'unread' || patch.status === 'reading' || patch.status === 'read') {
+          next.status = patch.status;
+        } else {
+          throw new InvalidError('status must be unread, reading, or read');
+        }
+        edited.add('status');
+      }
+      if ('tags' in patch) {
+        const rawList = Array.isArray(patch.tags)
+          ? patch.tags
+          : typeof patch.tags === 'string'
+            ? patch.tags.split(/\s*[,;]\s*/)
+            : null;
+        if (!rawList) throw new InvalidError('tags must be a list of strings');
+        const seen = new Set<string>();
+        const cleaned: string[] = [];
+        for (const [i, item] of rawList.entries()) {
+          const t = text(item, `tag ${i + 1}`, 40).replace(/^#+/, '').trim();
+          if (!t) continue;
+          const key = t.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          cleaned.push(t);
+          if (cleaned.length >= 25) break;
+        }
+        if (cleaned.length) next.tags = cleaned;
+        else delete next.tags;
+        edited.add('tags');
+      }
       next.edited = [...edited];
       await writeAtomic(join(this.dir(slug), 'meta.json'), JSON.stringify(next, null, 2) + '\n');
       return next;
@@ -498,6 +538,212 @@ export class Library {
           if (decoded && decoded.bytes.length > 0) {
             const mime = typeof rec.mimeType === 'string' && rec.mimeType ? rec.mimeType : decoded.mimeType;
             await this.saveArtifact(slug, id, decoded.bytes, mime);
+            storedArtifacts.push(id);
+            continue;
+          }
+        }
+        remainingFiles[id] = entry;
+      }
+    }
+    const slim: BoardDoc = { ...doc, files: remainingFiles };
+    const raw = JSON.stringify(slim) + '\n';
+    await writeAtomic(p, raw);
+    return { etag: sha256(raw), storedArtifacts };
+  }
+
+  /* ---- Cross-paper synthesis notes (<library>/_notes/<slug>/) ---- */
+
+  private notesRoot(): string {
+    return join(this.root, '_notes');
+  }
+
+  private noteDir(slug: string): string {
+    if (!isValidSlug(slug)) throw new InvalidError(`invalid note id "${slug}"`);
+    return join(this.notesRoot(), slug);
+  }
+
+  private noteArtifactsDir(slug: string): string {
+    return join(this.noteDir(slug), 'artifacts');
+  }
+
+  private async noteExists(slug: string): Promise<boolean> {
+    return exists(join(this.noteDir(slug), 'note.json'));
+  }
+
+  async listNotes(): Promise<NoteSummary[]> {
+    const entries = await readdir(this.notesRoot(), { withFileTypes: true }).catch(() => []);
+    const found = await Promise.all(
+      entries
+        .filter((d) => d.isDirectory() && isValidSlug(d.name))
+        .map(async (d) => {
+          const p = join(this.notesRoot(), d.name, 'note.json');
+          if (!(await exists(p))) return null;
+          try {
+            return summarizeNote(JSON.parse(await readFile(p, 'utf8')) as NoteDoc);
+          } catch {
+            return null;
+          }
+        }),
+    );
+    return found.filter((n): n is NoteSummary => n !== null).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async createNote(
+    opts: { slug?: string; kicker?: string; title?: string; lede?: string; papers?: NotePaperLink[]; blocks?: NoteBlock[] } = {},
+  ): Promise<{ note: NoteDoc; etag: string }> {
+    const title = opts.title?.trim() || 'Untitled note';
+    let slug = opts.slug ? opts.slug : slugify(title);
+    if (!isValidSlug(slug)) throw new InvalidError(`invalid note id "${slug}"`);
+    await mkdir(this.notesRoot(), { recursive: true });
+    if (!opts.slug) {
+      const base = slug;
+      for (let n = 2; await exists(join(this.notesRoot(), slug)); n++) slug = `${base}-${n}`;
+    } else if (await exists(join(this.notesRoot(), slug))) {
+      throw new InvalidError(`a note with id "${slug}" already exists`);
+    }
+    const note = emptyNote(slug, {
+      ...(opts.kicker !== undefined ? { kicker: opts.kicker } : {}),
+      title,
+      ...(opts.lede !== undefined ? { lede: opts.lede } : {}),
+      ...(opts.papers !== undefined ? { papers: opts.papers } : {}),
+      ...(opts.blocks !== undefined ? { blocks: opts.blocks } : {}),
+    });
+    const errs = validateNote(note);
+    if (errs.length) throw new InvalidError('note is not valid', errs);
+    const dir = this.noteDir(slug);
+    await mkdir(dir, { recursive: true });
+    const raw = JSON.stringify(note, null, 2) + '\n';
+    await writeAtomic(join(dir, 'note.json'), raw);
+    await writeAtomic(join(dir, 'note.md'), noteToMarkdown(note));
+    return { note, etag: sha256(raw) };
+  }
+
+  async loadNote(slug: string): Promise<{ note: NoteDoc; etag: string }> {
+    const p = join(this.noteDir(slug), 'note.json');
+    if (!(await exists(p))) throw new NotFoundError(`note "${slug}"`);
+    const raw = await readFile(p, 'utf8');
+    return { note: JSON.parse(raw) as NoteDoc, etag: sha256(raw) };
+  }
+
+  async saveNote(slug: string, doc: unknown, ifMatch: string | null): Promise<{ note: NoteDoc; etag: string }> {
+    const dir = this.noteDir(slug);
+    const p = join(dir, 'note.json');
+    if (!(await exists(p))) throw new NotFoundError(`note "${slug}"`);
+    const errs = validateNote(doc);
+    if (errs.length) throw new InvalidError('note is not valid', errs);
+    if ((doc as NoteDoc).slug !== slug) throw new InvalidError('note.slug does not match the note being saved');
+
+    const current = sha256(await readFile(p, 'utf8'));
+    if (ifMatch !== null && current !== ifMatch) throw new ConflictError();
+
+    const updated: NoteDoc = { ...(doc as NoteDoc), updatedAt: new Date().toISOString() };
+    const raw = JSON.stringify(updated, null, 2) + '\n';
+    await writeAtomic(p, raw);
+    await writeAtomic(join(dir, 'note.md'), noteToMarkdown(updated));
+    return { note: updated, etag: sha256(raw) };
+  }
+
+  async deleteNote(slug: string): Promise<void> {
+    const dir = this.noteDir(slug);
+    if (!(await exists(join(dir, 'note.json')))) throw new NotFoundError(`note "${slug}"`);
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  async saveNoteArtifact(slug: string, id: string, bytes: Uint8Array, mimeType: string): Promise<ArtifactInfo> {
+    if (!(await this.noteExists(slug))) throw new NotFoundError(`note "${slug}"`);
+    if (!isValidArtifactId(id)) throw new InvalidError(`invalid artifact id "${id}"`);
+    if (bytes.length === 0) throw new InvalidError('artifact is empty');
+    if (bytes.length > MAX_ARTIFACT_BYTES) throw new InvalidError(`artifact is larger than ${Math.round(MAX_ARTIFACT_BYTES / 1e6)} MB`);
+
+    const mime = normMime(mimeType);
+    const ext = extForMime(mime);
+    const filename = `${id}${ext}`;
+    const dir = this.noteArtifactsDir(slug);
+    await mkdir(dir, { recursive: true });
+    const p = join(dir, filename);
+    if (!(await exists(p))) {
+      await writeAtomic(p, bytes);
+    }
+    const st = await stat(p);
+    return { id, filename, mimeType: mime, bytes: st.size, created: Math.round(st.mtimeMs) };
+  }
+
+  async loadNoteArtifact(slug: string, id: string): Promise<ArtifactData | null> {
+    if (!(await this.noteExists(slug))) throw new NotFoundError(`note "${slug}"`);
+    if (!isValidArtifactId(id)) throw new InvalidError(`invalid artifact id "${id}"`);
+    const dir = this.noteArtifactsDir(slug);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const match = entries.find((e) => e.isFile() && e.name.startsWith(`${id}.`) && e.name.slice(id.length) === extname(e.name));
+    if (!match) return null;
+    const p = join(dir, match.name);
+    const [data, st] = await Promise.all([readFile(p), stat(p)]);
+    return {
+      id,
+      filename: match.name,
+      mimeType: mimeForExt(extname(match.name)),
+      bytes: data.length,
+      created: Math.round(st.mtimeMs),
+      data: new Uint8Array(data),
+    };
+  }
+
+  async loadNoteBoard(slug: string): Promise<{ board: BoardDoc | null; etag: string | null; storedArtifacts: string[] }> {
+    if (!(await this.noteExists(slug))) throw new NotFoundError(`note "${slug}"`);
+    const p = join(this.noteDir(slug), 'board.excalidraw');
+    if (!(await exists(p))) return { board: null, etag: null, storedArtifacts: [] };
+    const raw = await readFile(p, 'utf8');
+    const etag = sha256(raw);
+    const board = JSON.parse(raw) as BoardDoc;
+
+    const files: Record<string, unknown> = { ...((board.files as Record<string, unknown> | undefined) ?? {}) };
+    const storedArtifacts: string[] = [];
+    const referenced = new Set<string>();
+    for (const el of board.elements ?? []) {
+      const rec = el as { type?: unknown; isDeleted?: unknown; fileId?: unknown };
+      if (rec?.type === 'image' && !rec.isDeleted && typeof rec.fileId === 'string' && isValidArtifactId(rec.fileId)) {
+        referenced.add(rec.fileId);
+      }
+    }
+    for (const id of referenced) {
+      const art = await this.loadNoteArtifact(slug, id).catch(() => null);
+      if (art) {
+        storedArtifacts.push(id);
+        const existing = files[id] as { dataURL?: unknown } | undefined;
+        if (!existing || typeof existing.dataURL !== 'string') {
+          files[id] = {
+            id,
+            mimeType: art.mimeType,
+            dataURL: `data:${art.mimeType};base64,${Buffer.from(art.data).toString('base64')}`,
+            created: art.created,
+            lastRetrieved: art.created,
+          };
+        }
+      }
+    }
+    board.files = files;
+    return { board, etag, storedArtifacts };
+  }
+
+  async saveNoteBoard(slug: string, board: unknown, ifMatch: string | null): Promise<{ etag: string; storedArtifacts: string[] }> {
+    if (!(await this.noteExists(slug))) throw new NotFoundError(`note "${slug}"`);
+    const errs = validateBoard(board);
+    if (errs.length) throw new InvalidError('board is not valid', errs);
+    const p = join(this.noteDir(slug), 'board.excalidraw');
+    const current = (await exists(p)) ? sha256(await readFile(p, 'utf8')) : null;
+    if (current !== ifMatch) throw new ConflictError();
+
+    const doc = board as BoardDoc;
+    const storedArtifacts: string[] = [];
+    const remainingFiles: Record<string, unknown> = {};
+    if (doc.files && typeof doc.files === 'object') {
+      for (const [id, entry] of Object.entries(doc.files)) {
+        if (id.startsWith(BOARD_PAGE_FILE_PREFIX)) continue;
+        const rec = entry as { id?: unknown; mimeType?: unknown; dataURL?: unknown } | null;
+        if (isValidArtifactId(id) && rec && typeof rec.dataURL === 'string') {
+          const decoded = decodeDataUrl(rec.dataURL);
+          if (decoded && decoded.bytes.length > 0) {
+            const mime = typeof rec.mimeType === 'string' && rec.mimeType ? rec.mimeType : decoded.mimeType;
+            await this.saveNoteArtifact(slug, id, decoded.bytes, mime);
             storedArtifacts.push(id);
             continue;
           }

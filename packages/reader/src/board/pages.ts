@@ -6,18 +6,23 @@
  * when zoomed in. They are never saved in board.excalidraw (that would make the file huge); they are
  * re-rendered from the PDF each time the board opens.
  */
-import { getDocument, GlobalWorkerOptions, type PDFDocumentLoadingTask, type PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { AnnotationMode, getDocument, GlobalWorkerOptions, type PDFDocumentLoadingTask, type PDFDocumentProxy, type PDFPageProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { BOARD_PAGE_FILE_PREFIX } from '@paper-reader/core';
 import { workerSrc } from '../worker.js';
+import { computeHorizontalTrim, INK_THRESHOLD, scanHorizontalBounds, selectSamplePages, type HorizontalBounds, type VerticalSpan } from './page-crop.js';
 
 export const UNITS_PER_POINT = 96 / 72;
 export const RENDER_SCALE = 2;
 export const PAGE_GAP = 64;
+const DETECT_SCALE = 0.25;
 
 export interface PageSize {
   page: number;
   width: number;
   height: number;
+  trimLeft: number;
+  trimRight: number;
+  fullWidth: number;
 }
 
 /**
@@ -55,11 +60,23 @@ export class PaperPdf {
     GlobalWorkerOptions.workerSrc = worker || workerSrc();
     const task = getDocument({ url });
     const doc = await task.promise;
-    const sizes: PageSize[] = [];
+    const raw: { page: number; fullWidth: number; height: number }[] = [];
     for (let i = 1; i <= doc.numPages; i++) {
       const vp = (await doc.getPage(i)).getViewport({ scale: UNITS_PER_POINT });
-      sizes.push({ page: i, width: Math.round(vp.width), height: Math.round(vp.height) });
+      raw.push({ page: i, fullWidth: Math.round(vp.width), height: Math.round(vp.height) });
     }
+    const trims = await detectHorizontalTrims(doc, raw);
+    const sizes: PageSize[] = raw.map((r) => {
+      const t = trims.get(r.page) ?? { trimLeft: 0, trimRight: 0 };
+      return {
+        page: r.page,
+        width: r.fullWidth - t.trimLeft - t.trimRight,
+        height: r.height,
+        trimLeft: t.trimLeft,
+        trimRight: t.trimRight,
+        fullWidth: r.fullWidth,
+      };
+    });
     return new PaperPdf(doc, task, sizes);
   }
 
@@ -67,13 +84,15 @@ export class PaperPdf {
     return this.doc.numPages;
   }
 
-  /** Renders a page to a canvas at `scale` pixels per scene unit. */
+  /** Renders a page to a canvas at `scale` pixels per scene unit (with left/right margins trimmed). */
   async canvas(n: number, scale = RENDER_SCALE): Promise<HTMLCanvasElement> {
     const page = await this.doc.getPage(n);
-    const vp = page.getViewport({ scale: UNITS_PER_POINT * scale });
+    const size = this.sizes[n - 1];
+    const trimLeft = size?.trimLeft ?? 0;
+    const vp = page.getViewport({ scale: UNITS_PER_POINT * scale, offsetX: -trimLeft * scale });
     const canvas = document.createElement('canvas');
-    canvas.width = Math.floor(vp.width);
-    canvas.height = Math.floor(vp.height);
+    canvas.width = Math.max(1, Math.floor((size ? size.width : vp.width / scale) * scale));
+    canvas.height = Math.max(1, Math.floor((size ? size.height : vp.height / scale) * scale));
     const ctx = canvas.getContext('2d')!;
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -121,7 +140,8 @@ export class PaperPdf {
 
   private async readLinks(n: number): Promise<PdfLink[]> {
     const page = await this.doc.getPage(n);
-    const vp = page.getViewport({ scale: UNITS_PER_POINT });
+    const trimLeft = this.sizes[n - 1]?.trimLeft ?? 0;
+    const vp = page.getViewport({ scale: UNITS_PER_POINT, offsetX: -trimLeft });
     const out: PdfLink[] = [];
     for (const a of await page.getAnnotations({ intent: 'display' })) {
       if (a.subtype !== 'Link' || !Array.isArray(a.rect)) continue;
@@ -151,7 +171,8 @@ export class PaperPdf {
     const index = typeof ref === 'number' ? ref : ref && typeof ref === 'object' ? await this.doc.getPageIndex(ref as Parameters<PDFDocumentProxy['getPageIndex']>[0]) : null;
     if (index === null || index < 0 || index >= this.doc.numPages) return null;
     const page = await this.doc.getPage(index + 1);
-    const vp = page.getViewport({ scale: UNITS_PER_POINT });
+    const trimLeft = this.sizes[index]?.trimLeft ?? 0;
+    const vp = page.getViewport({ scale: UNITS_PER_POINT, offsetX: -trimLeft });
     const kind = (arr[1] as { name?: string } | undefined)?.name;
     const num = (v: unknown) => (typeof v === 'number' ? v : null);
     let px: number | null = null;
@@ -177,8 +198,9 @@ export class PaperPdf {
 
   private async readTargetText(t: LinkTarget): Promise<TargetText> {
     const page = await this.doc.getPage(t.page);
-    const vp = page.getViewport({ scale: UNITS_PER_POINT });
-    const W = vp.width;
+    const size = this.sizes[t.page - 1];
+    const vp = page.getViewport({ scale: UNITS_PER_POINT, offsetX: -(size?.trimLeft ?? 0) });
+    const W = size?.width ?? vp.width;
     const items = (await page.getTextContent()).items
       .filter((i): i is (typeof i) & { str: string; transform: number[]; width: number } => 'str' in i && !!i.str.trim())
       .map((i) => {
@@ -253,4 +275,240 @@ export class PaperPdf {
 
 export function pageFileId(slug: string, n: number): string {
   return `${BOARD_PAGE_FILE_PREFIX}${slug}:${n}`;
+}
+
+interface TextItemLike {
+  str: string;
+  transform: number[];
+  width: number;
+  height?: number;
+}
+
+/**
+ * Returns the viewport bounding box [minX, minY, maxX, maxY] of a text item if it is written
+ * vertically on the rendered page (rotated ~90°/270° in viewport space), or null if horizontal.
+ */
+function verticalTextBox(
+  item: TextItemLike,
+  vp: { convertToViewportPoint(x: number, y: number): number[] },
+): [number, number, number, number] | null {
+  const [a, b, c, d, tx, ty] = item.transform;
+  const len = Math.hypot(a!, b!);
+  if (!len) return null;
+  const [x0, y0] = vp.convertToViewportPoint(tx!, ty!) as [number, number];
+  const [x1, y1] = vp.convertToViewportPoint(tx! + a!, ty! + b!) as [number, number];
+  if (Math.abs(y1 - y0) <= Math.abs(x1 - x0)) return null;
+  const ux = a! / len;
+  const uy = b! / len;
+  const adv = Math.max(item.width, item.height ?? 0, len * Math.max(1, item.str.length * 0.6));
+  const pts: [number, number][] = [
+    vp.convertToViewportPoint(tx! - 0.45 * c!, ty! - 0.45 * d!) as [number, number],
+    vp.convertToViewportPoint(tx! + ux * adv - 0.45 * c!, ty! + uy * adv - 0.45 * d!) as [number, number],
+    vp.convertToViewportPoint(tx! + 1.25 * c!, ty! + 1.25 * d!) as [number, number],
+    vp.convertToViewportPoint(tx! + ux * adv + 1.25 * c!, ty! + uy * adv + 1.25 * d!) as [number, number],
+  ];
+  return [
+    Math.min(pts[0]![0], pts[1]![0], pts[2]![0], pts[3]![0]),
+    Math.min(pts[0]![1], pts[1]![1], pts[2]![1], pts[3]![1]),
+    Math.max(pts[0]![0], pts[1]![0], pts[2]![0], pts[3]![0]),
+    Math.max(pts[0]![1], pts[1]![1], pts[2]![1], pts[3]![1]),
+  ];
+}
+
+/** Returns true if any pixel in the clamped [x0..x1] × [y0..y1] rectangle is non-white ink. */
+function rectHasInk(rgba: Uint8ClampedArray, w: number, h: number, x0: number, y0: number, x1: number, y1: number): boolean {
+  const rx0 = Math.max(0, Math.floor(x0));
+  const ry0 = Math.max(0, Math.floor(y0));
+  const rx1 = Math.min(w - 1, Math.ceil(x1));
+  const ry1 = Math.min(h - 1, Math.ceil(y1));
+  if (rx0 > rx1 || ry0 > ry1) return false;
+  for (let y = ry0; y <= ry1; y++) {
+    for (let x = rx0; x <= rx1; x++) {
+      const i = (y * w + x) * 4;
+      if (rgba[i]! < INK_THRESHOLD || rgba[i + 1]! < INK_THRESHOLD || rgba[i + 2]! < INK_THRESHOLD) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Measures the horizontal content bounds of a single page via a fast low-res render, skipping
+ * annotation appearance streams and masking out vertical text (e.g. arXiv stamps or rotated
+ * margin notices) so they do not prevent trimming.
+ */
+async function scanPagePixels(page: PDFPageProxy, canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D): Promise<HorizontalBounds | null> {
+  const vp = page.getViewport({ scale: UNITS_PER_POINT * DETECT_SCALE });
+  const w = Math.max(1, Math.floor(vp.width));
+  const h = Math.max(1, Math.floor(vp.height));
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+  const [, tc] = await Promise.all([
+    page.render({ canvas, canvasContext: ctx, viewport: vp, annotationMode: AnnotationMode.DISABLE }).promise,
+    page.getTextContent().catch(() => null),
+  ]);
+
+  const verticalSpans: VerticalSpan[] = [];
+  const horizItems: { x0: number; x1: number; y0: number; y1: number }[] = [];
+  if (tc) {
+    ctx.fillStyle = '#ffffff';
+    for (const raw of tc.items) {
+      if (!('str' in raw) || !raw.str.trim()) continue;
+      const item = raw as TextItemLike;
+      const box = verticalTextBox(item, vp);
+      if (box) {
+        const minX = Math.max(0, Math.floor(box[0]) - 3);
+        const minY = Math.max(0, Math.floor(box[1]) - 3);
+        const maxX = Math.min(w, Math.ceil(box[2]) + 3);
+        const maxY = Math.min(h, Math.ceil(box[3]) + 3);
+        ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
+        verticalSpans.push({ left: Math.max(0, box[0] / DETECT_SCALE), right: box[2] / DETECT_SCALE });
+      } else {
+        const [a, b, c, d, tx, ty] = item.transform;
+        const len = Math.hypot(a!, b!);
+        if (!len) continue;
+        const [x0, y0] = vp.convertToViewportPoint(tx!, ty!) as [number, number];
+        const [x1, y1] = vp.convertToViewportPoint(tx! + (a! / len) * item.width, ty! + (b! / len) * item.width) as [number, number];
+        const [, yTop] = vp.convertToViewportPoint(tx! + c!, ty! + d!) as [number, number];
+        horizItems.push({
+          x0: Math.min(x0, x1),
+          x1: Math.max(x0, x1),
+          y0: Math.min(y0, y1, yTop) - 2,
+          y1: Math.max(y0, y1, yTop) + 2,
+        });
+      }
+    }
+  }
+
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const bounds = scanHorizontalBounds(rgba, w, h, DETECT_SCALE);
+  if (!bounds) return null;
+
+  // Only count horizontal text whose edges actually render visible ink (ignores clipped/invisible text).
+  let minHorizTextX = Infinity;
+  let maxHorizTextX = 0;
+  for (const it of horizItems) {
+    if (it.x0 >= -1 && it.x0 < w && rectHasInk(rgba, w, h, it.x0 - 2, it.y0, it.x0 + 4, it.y1)) {
+      minHorizTextX = Math.min(minHorizTextX, it.x0 / DETECT_SCALE);
+    }
+    if (it.x1 > 0 && it.x1 <= w + 1 && rectHasInk(rgba, w, h, it.x1 - 4, it.y0, it.x1 + 2, it.y1)) {
+      maxHorizTextX = Math.max(maxHorizTextX, it.x1 / DETECT_SCALE);
+    }
+  }
+
+  return {
+    ...bounds,
+    minHorizTextX: Number.isFinite(minHorizTextX) ? Math.max(0, Math.floor(minHorizTextX)) : null,
+    maxHorizTextX: maxHorizTextX > 0 ? Math.ceil(maxHorizTextX) : null,
+    ...(verticalSpans.length ? { verticalSpans } : {}),
+  };
+}
+
+/** Fast text-only horizontal bounds check for unsampled pages in long PDFs (ignores vertical text). */
+async function scanPageText(page: PDFPageProxy, fullWidth: number): Promise<HorizontalBounds | null> {
+  const vp = page.getViewport({ scale: UNITS_PER_POINT });
+  const tc = await page.getTextContent();
+  let left = Infinity;
+  let right = 0;
+  const verticalSpans: VerticalSpan[] = [];
+  for (const raw of tc.items) {
+    if (!('str' in raw) || !raw.str.trim()) continue;
+    const item = raw as TextItemLike;
+    const vBox = verticalTextBox(item, vp);
+    if (vBox) {
+      verticalSpans.push({ left: Math.max(0, vBox[0]), right: Math.min(fullWidth, vBox[2]) });
+      continue;
+    }
+    const [a, b, , , tx, ty] = item.transform;
+    const len = Math.hypot(a!, b!);
+    if (!len) continue;
+    const [x0] = vp.convertToViewportPoint(tx!, ty!) as [number, number];
+    const [x1] = vp.convertToViewportPoint(tx! + (a! / len) * item.width, ty! + (b! / len) * item.width) as [number, number];
+    left = Math.min(left, x0, x1);
+    right = Math.max(right, x0, x1);
+  }
+  if (!Number.isFinite(left) || right <= 0) return null;
+  return {
+    left: Math.max(0, Math.floor(left)),
+    right: Math.min(fullWidth, Math.ceil(right)),
+    leftStampEnd: null,
+    leftAfterStamp: null,
+    rightStampStart: null,
+    rightBeforeStamp: null,
+    minHorizTextX: Math.max(0, Math.floor(left)),
+    maxHorizTextX: Math.min(fullWidth, Math.ceil(right)),
+    ...(verticalSpans.length ? { verticalSpans } : {}),
+  };
+}
+
+/**
+ * Detects uniform safe left/right trims per page-width group.
+ * Falls back gracefully to zero trim when canvas APIs are unavailable (e.g. non-browser tests).
+ */
+async function detectHorizontalTrims(
+  doc: PDFDocumentProxy,
+  raw: readonly { page: number; fullWidth: number; height: number }[],
+): Promise<Map<number, { trimLeft: number; trimRight: number }>> {
+  const trims = new Map<number, { trimLeft: number; trimRight: number }>();
+  if (typeof document === 'undefined' || !raw.length) return trims;
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return trims;
+
+  const byWidth = new Map<number, number[]>();
+  for (const r of raw) {
+    const list = byWidth.get(r.fullWidth);
+    if (list) list.push(r.page);
+    else byWidth.set(r.fullWidth, [r.page]);
+  }
+
+  try {
+    for (const [fullWidth, pages] of byWidth) {
+      const sampled = new Set(selectSamplePages(pages, 16));
+      const samples: { page: number; bounds: HorizontalBounds | null }[] = [];
+      let baselineLeft = Infinity;
+      let baselineRight = 0;
+
+      // Pixel-scan representative pages first to establish true visible-ink margins.
+      for (const n of pages) {
+        if (!sampled.has(n)) continue;
+        try {
+          const page = await doc.getPage(n);
+          const bounds = await scanPagePixels(page, canvas, ctx);
+          samples.push({ page: n, bounds });
+          if (bounds) {
+            const left = bounds.leftAfterStamp ?? bounds.left;
+            const right = bounds.rightBeforeStamp ?? bounds.right;
+            if (left < baselineLeft) baselineLeft = left;
+            if (right > baselineRight) baselineRight = right;
+          }
+        } catch {
+          // Ignore individual page probe failures; other pages still inform the trim.
+        }
+      }
+
+      // Fast text-scan remaining pages; verify any outlier with a pixel scan so clipped or
+      // invisible figure text (common in matplotlib/LaTeX PDFs) cannot block margin trimming.
+      for (const n of pages) {
+        if (sampled.has(n)) continue;
+        try {
+          const page = await doc.getPage(n);
+          let bounds = await scanPageText(page, fullWidth);
+          if (bounds && (bounds.left < baselineLeft || bounds.right > baselineRight)) {
+            bounds = await scanPagePixels(page, canvas, ctx);
+          }
+          samples.push({ page: n, bounds });
+        } catch {
+          // Ignore individual page probe failures; other pages still inform the trim.
+        }
+      }
+
+      const trim = computeHorizontalTrim(samples, fullWidth);
+      for (const n of pages) trims.set(n, trim);
+    }
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+  return trims;
 }

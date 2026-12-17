@@ -4,13 +4,12 @@
  * - Pages are locked image elements (customData.paperReader.kind = 'page'). Their pictures are
  *   rendered from the PDF when the board opens and never saved.
  * - Everything else is ordinary Excalidraw: draw, write, sticky notes, arrows, frames.
- * - Text mode (the default): drag over a page's words to select them, as in a PDF reader. A menu
- *   offers Highlight (drawn as translucent boxes on the board), questions to a model and a note.
- *   Each gets a card beside the page, joined to the words by an arrow (Cards.tsx): the quote, the
- *   answer, a note you can type into, and a delete button. Each is also saved as an annotation with
- *   the quote, so it can be found again in the text.
- * - Shapes mode: Excalidraw's own selection. "Ask about selection" sends what is selected: the text
- *   of selected notes, and a picture of the part of the page the selection covers.
+ * - Drag over a page's words to select them, as in a PDF reader. A menu offers Highlight (drawn as
+ *   translucent boxes on the board) and a note. Each gets a card beside the page, joined to the
+ *   words by an arrow (Cards.tsx): the quote, a note you can type into, and a delete button. Each
+ *   is also saved as an annotation with the quote, so it can be found again in the text.
+ * - While a drawing or hand tool is active in Excalidraw's toolbar, the text overlay yields pointer
+ *   events so you can still draw or pan over pages, then re-enables automatically on selection.
  * - Saves board.excalidraw (Excalidraw's own format) a moment after each change.
  */
 import { CaptureUpdateAction, convertToExcalidrawElements, Excalidraw, getCommonBounds, newElementWith, serializeAsJSON } from '@excalidraw/excalidraw';
@@ -24,15 +23,14 @@ import {
   type Annotation,
   type AnnotationDoc,
   type AnnotationStore,
-  type AskAction,
   type BoardDoc,
-  type ModelId,
   type NormRect,
   type Selector,
 } from '@paper-reader/core';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { askStream, renamePaper, type BoardStore } from '../api.js';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { renamePaper, type BoardStore } from '../api.js';
 import { liveSceneSignature, mergeBoardFiles, userFiles } from './board-files.js';
+import { computeSyncedPageBox, type PageCrop } from './page-crop.js';
 import { PAGE_GAP, pageFileId, type PageSize, type PaperPdf } from './pages.js';
 import { cardData, Cards } from './Cards.js';
 import { Links, type LinksHandle } from './Links.js';
@@ -44,20 +42,12 @@ type El = ExcalidrawElement;
 
 type Box = { x1: number; y1: number; x2: number; y2: number };
 
-const ACTIONS: { id: AskAction; label: string }[] = [
-  { id: 'explain', label: 'Explain' },
-  { id: 'intuition', label: 'Intuition' },
-  { id: 'derive', label: 'Derive step by step' },
-  { id: 'supported', label: 'Is this supported?' },
-  { id: 'define', label: 'Define' },
-];
-const ACTION_LABEL: Record<AskAction, string> = { ask: 'Ask', explain: 'Explain', intuition: 'Intuition', derive: 'Derive step by step', supported: 'Is this supported?', define: 'Define' };
-
 interface PaperData {
   /** 'note' is the older sticky note card (text drawn by Excalidraw); boards with one are converted to 'clip'. */
   kind: 'page' | 'clip' | 'answer' | 'note' | 'highlight' | 'link';
   page?: number;
   annotationId?: string;
+  crop?: PageCrop;
 }
 
 function paperData(e: El): PaperData | undefined {
@@ -73,11 +63,41 @@ export function pageElements(slug: string, sizes: PageSize[], x = 0, y0 = 0): El
     y += s.height + PAGE_GAP;
     return sk;
   });
-  return convertToExcalidrawElements(skeletons).map((e, i) => ({
-    ...e,
-    locked: true,
-    customData: { paperReader: { kind: 'page', page: sizes[i]!.page } },
-  })) as El[];
+  return convertToExcalidrawElements(skeletons).map((e, i) => {
+    const s = sizes[i]!;
+    const crop: PageCrop | undefined = s.trimLeft || s.trimRight ? { left: s.trimLeft, right: s.trimRight, fullWidth: s.fullWidth } : undefined;
+    return {
+      ...e,
+      locked: true,
+      customData: { paperReader: { kind: 'page', page: s.page, ...(crop ? { crop } : {}) } },
+    };
+  }) as El[];
+}
+
+/**
+ * Aligns saved page elements to the current horizontal margin crop without moving page content in
+ * scene coordinates, so existing highlights, arrows, and drawings stay over the exact same words.
+ */
+function syncPageCrops(elements: readonly El[], sizes: readonly PageSize[]): El[] {
+  let changed = false;
+  const out = elements.map((el) => {
+    if (!isPage(el)) return el;
+    const d = paperData(el)!;
+    const size = d.page ? sizes[d.page - 1] : undefined;
+    if (!size) return el;
+    const next = computeSyncedPageBox(el, d.crop, size);
+    if (!next) return el;
+    changed = true;
+    const nextPaperReader: PaperData = { ...d };
+    if (next.crop) nextPaperReader.crop = next.crop;
+    else delete nextPaperReader.crop;
+    return newElementWith(el, {
+      x: next.x,
+      width: next.width,
+      customData: { ...(el.customData as Record<string, unknown>), paperReader: nextPaperReader },
+    }) as El;
+  });
+  return changed ? out : (elements as El[]);
 }
 
 function bounds(els: readonly El[]): Box | null {
@@ -86,23 +106,13 @@ function bounds(els: readonly El[]): Box | null {
   return { x1, y1, x2, y2 };
 }
 
-function overlap(a: Box, b: Box): Box | null {
-  const x1 = Math.max(a.x1, b.x1);
-  const y1 = Math.max(a.y1, b.y1);
-  const x2 = Math.min(a.x2, b.x2);
-  const y2 = Math.min(a.y2, b.y2);
-  return x2 > x1 && y2 > y1 ? { x1, y1, x2, y2 } : null;
-}
-
 interface SelectionInfo {
-  ids: string[];
   text: string;
   box: Box;
-  page: { n: number; el: El; rect: NormRect } | null;
-  /** Set when the selection is words selected in a page's text (Text mode). */
-  quote?: { selectors: Selector[]; normRects: NormRect[] };
-  /** Where to show the menu, relative to the board area; none means the top-right corner. */
-  anchor?: { x: number; y: number };
+  page: { n: number; el: El; rect: NormRect };
+  quote: { selectors: Selector[]; normRects: NormRect[] };
+  /** Where to show the menu, relative to the board area. */
+  anchor: { x: number; y: number };
 }
 
 /** A text selection as SelectionInfo: the page region is the union of its line boxes. */
@@ -114,7 +124,6 @@ function fromTextSelection(t: TextSelection): SelectionInfo {
   const ys2 = t.normRects.map((r) => r[1] + r[3]);
   const [nx1, ny1, nx2, ny2] = [Math.min(...xs1), Math.min(...ys1), Math.max(...xs2), Math.max(...ys2)];
   return {
-    ids: [],
     text: t.quote.exact,
     box: { x1: el.x + nx1 * el.width, y1: el.y + ny1 * el.height, x2: el.x + nx2 * el.width, y2: el.y + ny2 * el.height },
     page: { n: t.page, el, rect: [nx1, ny1, nx2 - nx1, ny2 - ny1] },
@@ -318,31 +327,6 @@ function getSelectorRect(a: Annotation): NormRect | null {
   return [Math.min(...xs1), Math.min(...ys1), Math.max(...xs2) - Math.min(...xs1), Math.max(...ys2) - Math.min(...ys1)];
 }
 
-/** What is selected, the text in it, and which page (and which part of it) it covers. */
-function describeSelection(all: readonly El[], selected: Record<string, true>): SelectionInfo | null {
-  const live = all.filter((e) => !e.isDeleted);
-  const chosen = live.filter((e) => selected[e.id] && !isPage(e));
-  if (!chosen.length) return null;
-  const ids = new Set(chosen.map((e) => e.id));
-  // text inside selected shapes (bound labels) counts as selected text too
-  const texts = live.filter((e) => e.type === 'text' && (ids.has(e.id) || (e.containerId && ids.has(e.containerId)))) as (El & { text: string })[];
-  const box = bounds(chosen)!;
-  let best: SelectionInfo['page'] = null;
-  let bestArea = 0;
-  for (const p of live.filter(isPage)) {
-    const pb = { x1: p.x, y1: p.y, x2: p.x + p.width, y2: p.y + p.height };
-    const o = overlap(box, pb);
-    if (!o) continue;
-    const area = (o.x2 - o.x1) * (o.y2 - o.y1);
-    if (area > bestArea) {
-      bestArea = area;
-      const r = (n: number) => Math.round(n * 1e4) / 1e4;
-      best = { n: paperData(p)!.page!, el: p, rect: [r((o.x1 - p.x) / p.width), r((o.y1 - p.y) / p.height), r((o.x2 - o.x1) / p.width), r((o.y2 - o.y1) / p.height)] };
-    }
-  }
-  return { ids: [...ids], text: texts.map((t) => t.text).join('\n\n'), box, page: best };
-}
-
 /** Merges two versions of the scene after a save conflict: the higher version of each element wins. */
 function mergeElements(local: readonly El[], remote: readonly El[]): El[] {
   const byId = new Map<string, El>();
@@ -377,7 +361,6 @@ export function Board(props: BoardProps) {
   const canRename = !readonly && !annotations.readonly;
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const [status, setStatus] = useState<{ text: string; kind: 'info' | 'error' }>({ text: '', kind: 'info' });
-  const [selCount, setSelCount] = useState(0);
   const [asking, setAsking] = useState<SelectionInfo | null>(null);
   const [missingPages, setMissingPages] = useState<number[]>([]);
   const notes = useAnnotations(annotations, slug, props.initialAnnotations, props.initialAnnotationsEtag, emit);
@@ -393,13 +376,15 @@ export function Board(props: BoardProps) {
   /** Deleted here, kept so an undo that brings a card back brings its annotation back too. */
   const removed = useRef(new Map<string, { ann: Annotation; elements: string[] }>());
   const cardIds = useRef<Set<string> | null>(null);
-  // Text mode: drags over pages select words. Shapes mode: Excalidraw's own selection.
-  const [textMode, setTextMode] = useState(true);
-  const textModeRef = useRef(true);
-  textModeRef.current = textMode;
+  // Active whenever Excalidraw's selection tool is active; yields while a drawing or hand tool is chosen.
+  const [textActive, setTextActive] = useState(true);
+  const textActiveRef = useRef(true);
+  textActiveRef.current = textActive;
 
   const initial = useMemo(() => {
-    const elements = (props.initialBoard?.elements?.length ? props.initialBoard.elements : pageElements(slug, pdf.sizes)) as El[];
+    const elements = props.initialBoard?.elements?.length
+      ? syncPageCrops(props.initialBoard.elements as El[], pdf.sizes)
+      : pageElements(slug, pdf.sizes);
     const savedFiles = (props.initialBoard?.files ?? {}) as BinaryFiles;
     const appState = { viewBackgroundColor: '#fafaf9', ...((props.initialBoard?.appState as Partial<AppState>) ?? {}) };
     return { elements, files: savedFiles, appState, scrollToContent: !props.initialBoard };
@@ -413,7 +398,6 @@ export function Board(props: BoardProps) {
   const saved = useRef(liveSceneSignature(initial.elements, knownFiles.current));
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saving = useRef<Promise<void> | null>(null);
-  const selRef = useRef(0);
 
   /** Uploads a single user media file immediately to <library>/<slug>/artifacts/. */
   const uploadArtifact = useCallback(
@@ -473,7 +457,7 @@ export function Board(props: BoardProps) {
           const have = api.getFiles();
           const missing = Object.values(remoteFiles).filter((f) => !have[f.id]);
           if (missing.length) api.addFiles(missing);
-          const merged = mergeElements(api.getSceneElementsIncludingDeleted(), (remote.board?.elements ?? []) as El[]);
+          const merged = syncPageCrops(mergeElements(api.getSceneElementsIncludingDeleted(), (remote.board?.elements ?? []) as El[]), pdf.sizes);
           api.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER });
           return run();
         }
@@ -557,12 +541,15 @@ export function Board(props: BoardProps) {
 
   const onChange = useCallback(
     (els: readonly El[], appState: AppState, files: BinaryFiles) => {
-      // picking a drawing tool leaves text mode
-      if (textModeRef.current && appState.activeTool.type !== 'selection') setTextMode(false);
-      const n = Object.keys(appState.selectedElementIds).filter((id) => !els.find((e) => e.id === id && isPage(e))).length;
-      if (n !== selRef.current) {
-        selRef.current = n;
-        setSelCount(n);
+      // Yield page text selection while a drawing or hand tool is chosen, then restore it on selection.
+      const isSelectionTool = appState.activeTool.type === 'selection';
+      if (isSelectionTool !== textActiveRef.current) {
+        textActiveRef.current = isSelectionTool;
+        setTextActive(isSelectionTool);
+        if (!isSelectionTool) {
+          setAsking(null);
+          document.getSelection()?.removeAllRanges();
+        }
       }
       refreshMissing(els);
       if (readonly) return;
@@ -685,19 +672,6 @@ export function Board(props: BoardProps) {
     if (card.x < vx1 || card.x + card.width > vx2 || card.y < vy1 || card.y + card.height > vy2) api.scrollToContent([hit, card], { fitToContent: false, animate: true });
   };
 
-  const chooseMode = (text: boolean) => {
-    setTextMode(text);
-    setAsking(null);
-    document.getSelection()?.removeAllRanges();
-    if (text && api) api.setActiveTool({ type: 'selection' });
-  };
-
-  const openAsk = () => {
-    if (!api) return;
-    const info = describeSelection(api.getSceneElements(), api.getAppState().selectedElementIds as Record<string, true>);
-    if (info) setAsking(info);
-  };
-
   return (
     <div className="board">
       <header className="board-bar">
@@ -740,25 +714,12 @@ export function Board(props: BoardProps) {
             </select>
           </label>
         )}
-        <div className="seg" role="radiogroup" aria-label="What dragging selects">
-          <button type="button" role="radio" aria-checked={textMode} className={textMode ? 'on' : ''} onClick={() => chooseMode(true)} title="Select words on the pages to highlight, ask or take a note">
-            Text
-          </button>
-          <button type="button" role="radio" aria-checked={!textMode} className={!textMode ? 'on' : ''} onClick={() => chooseMode(false)} title="Select and move your drawings and cards">
-            Shapes
-          </button>
-        </div>
         <button type="button" className={`notes-btn${notesOpen ? ' on' : ''}`} aria-pressed={notesOpen} onClick={() => setNotesOpen((o) => !o)} title="List every highlight, note and question">
           Notes{notes.doc.annotations.length ? ` · ${notes.doc.annotations.length}` : ''}
         </button>
         <span className="muted status" role="status" data-kind={status.kind}>
           {status.text}
         </span>
-        {!readonly && !textMode && (
-          <button type="button" className="ask-btn" disabled={!selCount} onClick={openAsk} title={selCount ? 'Ask about what is selected' : 'Select notes, or draw a box over part of a page, then ask'}>
-            Ask about selection
-          </button>
-        )}
       </header>
       <div className={`board-main${notesOpen ? ' with-notes' : ''}`}>
       <div className="board-canvas">
@@ -771,33 +732,30 @@ export function Board(props: BoardProps) {
           UIOptions={{ canvasActions: { loadScene: false, saveToActiveFile: false, export: { saveFileToDisk: true } } }}
         />
         {api && <Cards api={api} doc={notes.doc} readonly={readonly} focus={focus} onNote={setNote} onDelete={deleteCard} />}
-        {api && <Links ref={links} api={api} pdf={pdf} active={textMode} />}
+        {api && <Links ref={links} api={api} pdf={pdf} active={textActive} />}
         {api && (
           <TextLayers
             api={api}
             pdf={pdf}
-            active={textMode}
+            active={textActive}
             onSelect={(t) => !readonly && setAsking(fromTextSelection(t))}
-            onClear={() => setAsking((a) => (a?.quote ? null : a))}
+            onClear={() => setAsking(null)}
             onPoint={onPagePoint}
           />
         )}
         {asking && api && (
-          <AskPanel
-            key={asking.quote ? JSON.stringify(asking.quote.selectors[1]) + asking.page?.n : asking.ids.join()}
+          <TextMenu
+            key={JSON.stringify(asking.quote.selectors[1]) + asking.page.n}
             info={asking}
             api={api}
-            pdf={pdf}
             slug={slug}
-            server={server}
-            title={title}
             commit={(a) => {
               notes.commit(a);
               setActiveId(a.id);
             }}
             focusNote={focusNote}
             onClose={() => setAsking(null)}
-            onAnswered={(what) => {
+            onDone={(what) => {
               setAsking(null);
               setStatus({ text: what, kind: 'info' });
             }}
@@ -868,74 +826,63 @@ function TitleField({ value, onRename, onError }: { value: string; onRename: (ti
 
 // ------------------------------------------------------------------ the selection menu
 
-interface AskPanelProps {
+interface TextMenuProps {
   info: SelectionInfo;
   api: ExcalidrawImperativeAPI;
-  pdf: PaperPdf;
   slug: string;
-  server: string;
-  title: string;
   /** Records an annotation (saved with the paper's other notes, and listed in the Notes panel). */
   commit: (a: Annotation) => void;
   onClose: () => void;
-  /** Called once a highlight, note or answer is on the board; the menu closes then, so it does not cover it. */
-  onAnswered: (what: string) => void;
+  /** Called once a highlight or note is on the board; the menu closes then, so it does not cover it. */
+  onDone: (what: string) => void;
   /** Puts the cursor in the note of a new card. */
   focusNote: (annotationId: string) => void;
 }
 
 const ME = { type: 'Person' as const, name: 'me' };
 
-/**
- * The menu for a selection. For words selected in a page: Highlight, a note, or a question. For a
- * region (Shapes mode): a question about that part of the page and any selected notes.
- */
-function AskPanel({ info, api, pdf, slug, server, title, commit, onClose, onAnswered, focusNote }: AskPanelProps) {
-  const [model, setModel] = useState<ModelId>('claude');
-  const [question, setQuestion] = useState('');
+/** The menu for words selected in a page: Highlight (four colours) or a note. */
+function TextMenu({ info, api, slug, commit, onClose, onDone, focusNote }: TextMenuProps) {
   const [note, setNote] = useState('');
-  const [answer, setAnswer] = useState('');
-  const [phase, setPhase] = useState<'idle' | 'asking'>('idle');
-  const [error, setError] = useState<string | null>(null);
-  const abort = useRef<AbortController | null>(null);
-  const isText = !!info.quote;
 
-  useEffect(() => () => abort.current?.abort(), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const what = isText
-    ? 'the selected text'
-    : [info.text.trim() ? 'your selected notes' : null, info.page ? `part of page ${info.page.n}` : null].filter(Boolean).join(' and ') || 'the selection';
-
-  function addToBoard(els: El[], select?: string) {
+  function addToBoard(els: El[]) {
     api.updateScene({
       elements: [...api.getSceneElementsIncludingDeleted(), ...els],
-      ...(select ? { appState: { selectedElementIds: { [select]: true } } } : {}),
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     });
-  }
-
-  /** For a text selection: the annotation (with the quote) and its highlight boxes on the page. */
-  function startTextAnnotation(motivation: Annotation['motivation'], color: NonNullable<Annotation['color']>, body: Annotation['body']): Annotation {
-    const ann = makeAnnotation({ slug, page: info.page!.n, motivation, selector: info.quote!.selectors, body, color });
-    addToBoard(highlightElements(info.page!.el, info.quote!.normRects, color, info.page!.n, ann.id));
-    document.getSelection()?.removeAllRanges();
-    return ann;
   }
 
   /** Highlights the words in a colour; a note typed in the menu goes with it. */
   function highlight(color: NonNullable<Annotation['color']>) {
     const text = note.trim();
-    const ann = startTextAnnotation(text ? 'commenting' : 'highlighting', color, text ? [makeBody('commenting', text, ME)] : []);
-    saveAnnotation(ann);
-    addCard('clip', ann.id);
-    if (text) onAnswered('Highlighted, with your note');
+    const ann = makeAnnotation({
+      slug,
+      page: info.page.n,
+      motivation: text ? 'commenting' : 'highlighting',
+      selector: info.quote.selectors,
+      body: text ? [makeBody('commenting', text, ME)] : [],
+      color,
+    });
+    addToBoard(highlightElements(info.page.el, info.quote.normRects, color, info.page.n, ann.id));
+    document.getSelection()?.removeAllRanges();
+    commit(ann);
+    placeCard(api, {
+      box: info.box,
+      pageEl: info.page.el,
+      page: info.page.n,
+      kind: 'clip',
+      quote: info.text,
+      annotationId: ann.id,
+    });
+    if (text) onDone('Highlighted, with your note');
     else {
-      onAnswered('Highlighted · write why on its card');
+      onDone('Highlighted · write why on its card');
       focusNote(ann.id);
     }
   }
@@ -944,178 +891,46 @@ function AskPanel({ info, api, pdf, slug, server, title, commit, onClose, onAnsw
     if (note.trim()) highlight('mark');
   }
 
-  async function ask(action: AskAction, q: string) {
-    setPhase('asking');
-    setAnswer('');
-    setError(null);
-    const ac = new AbortController();
-    abort.current = ac;
-    const label = q || ACTION_LABEL[action];
-    // a text selection is highlighted right away, so you can see what the answer will be about
-    const textAnn = isText ? startTextAnnotation('questioning', 'blue', [makeBody('questioning', label, ME)]) : null;
-    try {
-      const n = info.page?.n ?? null;
-      // a region is sent as a picture too; selected words are sent as text, which is enough
-      const [image, pageText, before, after] = n
-        ? await Promise.all([isText ? null : pdf.crop(n, info.page!.rect), pdf.text(n), pdf.text(n - 1), pdf.text(n + 1)])
-        : [null, '', '', ''];
-      let text = '';
-      let usedModel: string = model;
-      let failed: string | null = null;
-      await askStream(
-        server,
-        {
-          slug,
-          model,
-          action,
-          question: q,
-          selection: { exact: info.text, page: n },
-          context: { title, pageText, before, after, format: 'plain', ...(image ? { images: [{ mediaType: 'image/jpeg' as const, data: image }] } : {}) },
-        },
-        (ev) => {
-          if (ev.type === 'start' || ev.type === 'done') usedModel = ev.model;
-          else if (ev.type === 'delta') {
-            text += ev.text;
-            setAnswer(text);
-          } else if (ev.type === 'error') failed = ev.message;
-        },
-        ac.signal,
-      );
-      if (ac.signal.aborted) return;
-      text = text.trim();
-      if (!text) {
-        if (textAnn) saveAnnotation(textAnn);
-        setError(failed ?? 'No answer came back.');
-        setPhase('idle');
-        return;
-      }
-      const reply = makeBody('replying', text, { type: 'Software', name: usedModel });
-      const ann = textAnn
-        ? { ...textAnn, body: [...textAnn.body, reply] }
-        : n
-          ? makeAnnotation({ slug, page: n, motivation: 'questioning', selector: [{ type: 'PageRectSelector', rects: [info.page!.rect] }], body: [makeBody('questioning', label, ME), reply] })
-          : null;
-      const saved = ann ? saveAnnotation(ann) : undefined;
-      addCard('answer', saved, saved ? undefined : `${label}\n\n${text}\n\n— ${usedModel}`, text);
-      onAnswered('Answer added beside the page');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setPhase('idle');
-    }
-  }
-
-  function saveAnnotation(ann: Annotation): string {
-    commit(ann);
-    return ann.id;
-  }
-
-  function addCard(kind: 'clip' | 'answer', annotationId?: string, text?: string, answer?: string) {
-    placeCard(api, {
-      box: info.box,
-      pageEl: info.page?.el ?? null,
-      page: info.page?.n ?? null,
-      kind,
-      quote: info.quote ? info.text : '',
-      ...(annotationId ? { annotationId } : {}),
-      ...(text ? { text } : {}),
-      ...(answer ? { answer } : {}),
-    });
-  }
-
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    if (question.trim()) void ask('ask', question.trim());
+  const at = {
+    left: `clamp(12px, ${Math.round(info.anchor.x - 24)}px, calc(100% - 352px))`,
+    top: `clamp(12px, ${Math.round(info.anchor.y + 10)}px, calc(100% - 200px))`,
+    right: 'auto',
   };
 
-  const style = info.anchor
-    ? { left: `clamp(12px, ${Math.round(info.anchor.x - 24)}px, calc(100% - 452px))`, top: `clamp(12px, ${Math.round(info.anchor.y + 10)}px, calc(100% - 320px))`, right: 'auto' }
-    : undefined;
-
-  // selected words: highlight them, with a note if you like. Questions are asked about a region (Shapes mode).
-  if (isText) {
-    const at = info.anchor
-      ? { left: `clamp(12px, ${Math.round(info.anchor.x - 24)}px, calc(100% - 352px))`, top: `clamp(12px, ${Math.round(info.anchor.y + 10)}px, calc(100% - 200px))`, right: 'auto' }
-      : undefined;
-    return (
-      <div className="ask-panel text-menu" role="dialog" aria-label="Highlight or add a note" style={at}>
-        <div className="ask-head">
-          <strong>{`“${info.text.length > 60 ? info.text.slice(0, 57) + '…' : info.text}”`}</strong>
-          <button type="button" className="close" aria-label="Close" onClick={onClose}>
-            ×
-          </button>
-        </div>
-        <div className="chips">
-          <button type="button" className="chip primary" onClick={() => highlight('mark')}>
-            Highlight
-          </button>
-          {(['red', 'green', 'blue'] as const).map((c) => (
-            <button key={c} type="button" className={`swatch ${c}`} aria-label={`Highlight ${c}`} title={`Highlight ${c}`} onClick={() => highlight(c)} />
-          ))}
-        </div>
-        <div className="note-row">
-          <textarea
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                addNote();
-              }
-            }}
-            placeholder="Write a note about this…"
-            aria-label="Your note"
-            rows={2}
-          />
-          <button type="button" onClick={addNote} disabled={!note.trim()} title="Add note (⌘/Ctrl + Enter)">
-            Add note
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="ask-panel" role="dialog" aria-label={`Actions for ${what}`} style={style}>
+    <div className="ask-panel text-menu" role="dialog" aria-label="Highlight or add a note" style={at}>
       <div className="ask-head">
-        <strong>{`Ask about ${what}`}</strong>
+        <strong>{`“${info.text.length > 60 ? info.text.slice(0, 57) + '…' : info.text}”`}</strong>
         <button type="button" className="close" aria-label="Close" onClick={onClose}>
           ×
         </button>
       </div>
-      {phase === 'idle' && (
-        <>
-          <div className="chips">
-            {ACTIONS.map((a) => (
-              <button key={a.id} type="button" className="chip" onClick={() => void ask(a.id, '')}>
-                {a.label}
-              </button>
-            ))}
-          </div>
-          <form className="ask" onSubmit={submit}>
-            <input value={question} onChange={(e) => setQuestion(e.target.value)} placeholder="Ask a question…" aria-label="Your question" autoFocus />
-            <button type="submit">Ask</button>
-          </form>
-          <div className="models">
-            {(
-              [
-                ['claude', 'Claude'],
-                ['gemini', 'Gemini'],
-                ['agent', 'Coding agent'],
-              ] as const
-            ).map(([id, label]) => (
-              <label key={id}>
-                <input type="radio" name="model" checked={model === id} onChange={() => setModel(id)} /> {label}
-              </label>
-            ))}
-          </div>
-        </>
-      )}
-      {(phase === 'asking' || answer) && <div className={`answer${phase === 'asking' ? ' pending' : ''}`}>{answer}</div>}
-      {error && (
-        <div className="error" role="alert">
-          {error}
-        </div>
-      )}
+      <div className="chips">
+        <button type="button" className="chip primary" onClick={() => highlight('mark')}>
+          Highlight
+        </button>
+        {(['red', 'green', 'blue'] as const).map((c) => (
+          <button key={c} type="button" className={`swatch ${c}`} aria-label={`Highlight ${c}`} title={`Highlight ${c}`} onClick={() => highlight(c)} />
+        ))}
+      </div>
+      <div className="note-row">
+        <textarea
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              addNote();
+            }
+          }}
+          placeholder="Write a note about this…"
+          aria-label="Your note"
+          rows={2}
+        />
+        <button type="button" onClick={addNote} disabled={!note.trim()} title="Add note (⌘/Ctrl + Enter)">
+          Add note
+        </button>
+      </div>
     </div>
   );
 }

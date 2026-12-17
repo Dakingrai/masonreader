@@ -205,8 +205,10 @@ def main():
             print("open")
             s = open_board()
             check(len(s["pages"]) == 2 and all(p["locked"] and p["loaded"] for p in s["pages"]), f"both pages on the board, locked, pictures rendered ({s['pages']})")
-            check(s["pages"][0]["w"] == 816 and s["pages"][0]["h"] == 1056, "a Letter page is 816 x 1056 units (100% zoom = real size)")
-            check(page.locator("paper-reader .seg button.on").inner_text() == "Text", "Text selection is on by default")
+            check(500 <= s["pages"][0]["w"] < 816 and s["pages"][0]["h"] == 1056, f"a Letter page trims side white margins while keeping 1056 height ({s['pages'][0]['w']} x {s['pages'][0]['h']})")
+            check(page.locator("paper-reader .seg").count() == 0, "no Text/Shapes mode toggle in the toolbar")
+            check(page.locator("paper-reader .ask-btn").count() == 0, "no Shapes-mode Ask about selection button")
+            check(page.locator("paper-reader .text-overlay.active").count() == 1, "Text selection is active by default")
             page.wait_for_function("() => !!document.querySelector('paper-reader').shadowRoot.querySelector('.text-overlay .page-text[data-page=\\'1\\'] .textLayer span')", timeout=10000)
 
             print("rename the paper")
@@ -375,10 +377,6 @@ def main():
             text_box = page.evaluate(PHRASE, [1, phrase, None])
             check(all(overlap(h, text_box["box"]) > 0.85 for h in hl), "text stays aligned with the page after scrolling")
 
-            print("switch to Shapes")
-            page.locator("paper-reader .seg button", has_text="Shapes").click()
-            check(page.locator("paper-reader .ask-btn").is_disabled(), "Shapes mode shows Ask about selection, disabled with nothing selected")
-
             print("draw a box over the figure")
             page.evaluate(f"() => {{ const api = {API}; const p = api.getSceneElements().find(e => e.customData && e.customData.paperReader && e.customData.paperReader.page === 1); api.scrollToContent(p, {{ fitToContent: true }}); }}")
             time.sleep(0.5)
@@ -392,39 +390,17 @@ def main():
             s = page.evaluate(SCENE)
             check(s["rects"] == 1, "rectangle drawn over the page (the page itself did not move)")
             check(s["pages"][0]["x"] == 0 and s["pages"][0]["y"] == 0, "page stayed in place")
+            check(bool(wait_for(lambda: page.locator("paper-reader .text-overlay.active").count() == 1, timeout=3)), "text selection returns automatically after drawing")
             board = wait_for(lambda: read_json(board_file), timeout=5)
             check(bool(board), "board.excalidraw saved after drawing")
             if board:
                 page_files = [k for k in (board.get("files") or {}) if k.startswith("page:")]
                 check(not page_files, "page pictures are not stored in the board file")
                 check(sum(1 for e in board["elements"] if (e.get("customData") or {}).get("paperReader", {}).get("kind") == "page") == 2, "page elements are stored with their page numbers")
-
-            print("ask about it")
-            page.locator("paper-reader .ask-btn").click()
-            page.wait_for_selector("paper-reader .ask-panel", timeout=5000)
-            head = page.locator("paper-reader .ask-head strong").inner_text()
-            check("part of page 1" in head, f"panel says what is being asked about ({head!r})")
-            page.locator("paper-reader .ask-panel .chip", has_text="Explain").click()
-            page.wait_for_function(f"() => {API}.getSceneElements().filter(e => e.customData && e.customData.paperReader && e.customData.paperReader.kind === 'answer').length === 1", timeout=15000)
-            s = page.evaluate(SCENE)
-            ans = s["answers"][-1] if s["answers"] else {"text": ""}
-            check("the selected region on page 1 with 1 image(s)" in ans["text"], "answer card added, and the request carried a picture of the region")
-            check(ans["question"] == "Explain", f"card shows the question ({ans['question']!r})")
-            check(s["arrows"] == 3, f"an arrow to each card ({s['arrows']})")
-            time.sleep(0.5)
-            s = page.evaluate(SCENE)
-            ans = s["answers"][-1]
-            check(ans["h"] > 120 and abs(ans["h"] - ans["domH"]) <= 2, f"card's rectangle is as tall as its text ({ans['h']:.0f} vs {ans['domH']})")
-            doc = wait_for(lambda: (d := read_json(ann_file)) and len([x for x in d["annotations"] if x["motivation"] == "questioning"]) == 1 and d, timeout=5)
-            a = [x for x in (doc or {}).get("annotations", []) if x["motivation"] == "questioning"][-1] if doc else {}
-            rect = next((sel["rects"][0] for sel in a.get("target", {}).get("selector", []) if sel["type"] == "PageRectSelector"), None)
-            check(a.get("motivation") == "questioning" and a.get("target", {}).get("page") == 1, "question saved as an annotation on page 1")
-            check(bool(rect) and 0.05 < rect[0] < 0.1 and 0.3 < rect[1] < 0.33 and 0.4 < rect[2] < 0.45, f"annotation records where on the page ({rect})")
-            check(ans.get("annotationId") == a.get("id"), "card is linked to its annotation")
             page.screenshot(path=str(OUT / "board.png"))
 
             print("reload (with the highlight's card in the old sticky-note form)")
-            wait_for(lambda: (b := read_json(board_file)) and sum(1 for e in b["elements"] if (e.get("customData") or {}).get("paperReader", {}).get("kind") == "answer") == 1, timeout=6)
+            wait_for(lambda: (b := read_json(board_file)) and sum(1 for e in b["elements"] if e.get("type") == "rectangle" and not (e.get("customData") or {}).get("paperReader")) == 1, timeout=6)
             time.sleep(1.5)
             page.goto("about:blank")
             board = read_json(board_file)
@@ -439,7 +415,7 @@ def main():
             Path(board_file).write_text(json.dumps(board))
             s = open_board()
             time.sleep(0.5)
-            check(len(s["answers"]) == 1 and s["arrows"] == 3, "cards and arrows are back after reload")
+            check(s["rects"] == 1 and s["arrows"] == 2, "drawings, cards and arrows are back after reload")
             check(len(page.evaluate(HIGHLIGHTS)) >= 2, "highlights are back after reload")
             c = card_of(page, a0.get("id"))
             check(bool(c) and c["kind"] == "clip" and c["bg"] == "#ffffff" and c["note"] == "Key claim (edited)", f"an old sticky note card becomes a clip card with its note ({c and (c['kind'], c['bg'], c['note'])})")
@@ -448,7 +424,7 @@ def main():
             check(page.locator("paper-reader .board-bar .title-input").input_value() == "Circuit Discovery Notes", "the new name is kept after reload")
             check(read_json(ann_file)["paper"]["title"] == "Circuit Discovery Notes", "and annotations.json has it too")
             page.locator("paper-reader .notes-btn").click()
-            check(page.locator("paper-reader .notes-rail .note").count() == 3, "the Notes list has the highlight, the green note and the region question")
+            check(page.locator("paper-reader .notes-rail .note").count() == 2, "the Notes list has the highlight and the green note")
             check(all(p["loaded"] for p in s["pages"]), "page pictures re-rendered from the PDF")
 
             print("keyboard")
