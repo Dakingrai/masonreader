@@ -584,10 +584,23 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
     const searchInput = el('input', {
       type: 'search',
       className: 'paper-search-input',
-      placeholder: 'Search papers by title, author, venue, or year…',
+      placeholder: 'Search papers by title, author, venue, year, or tag…',
       autocomplete: 'off',
     });
     searchInput.setAttribute('aria-label', 'Search library papers');
+
+    let selectedTag: string | null = null;
+    const tagCounts = new Map<string, { label: string; count: number }>();
+    for (const p of libraryPapers) {
+      for (const rawTag of p.tags ?? []) {
+        const key = rawTag.toLowerCase();
+        const cur = tagCounts.get(key);
+        if (cur) cur.count += 1;
+        else tagCounts.set(key, { label: rawTag, count: 1 });
+      }
+    }
+    const allTags = [...tagCounts.entries()].sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label));
+    const tagBar = el('div', { className: 'paper-picker-tags' });
 
     const listEl = el('div', { className: 'clip-modal-list' });
     const closeBtn = el('button', { type: 'button', className: 'clip-modal-close', textContent: '×' });
@@ -599,12 +612,55 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
 
     const countEl = el('span', { className: 'paper-picker-count' });
 
+    const renderTagBar = () => {
+      if (!allTags.length) {
+        tagBar.hidden = true;
+        return;
+      }
+      tagBar.hidden = false;
+      const allBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: `paper-picker-tag-pill${selectedTag === null ? ' active' : ''}`,
+          textContent: 'All',
+        },
+      );
+      allBtn.addEventListener('click', () => {
+        selectedTag = null;
+        renderTagBar();
+        renderList();
+      });
+
+      const tagBtns = allTags.map(([key, info]) => {
+        const active = selectedTag === key;
+        const btn = el(
+          'button',
+          { type: 'button', className: `paper-picker-tag-pill${active ? ' active' : ''}` },
+          el('span', { textContent: `#${info.label}` }),
+          el('span', { className: 'paper-picker-tag-count', textContent: String(info.count) }),
+        );
+        btn.addEventListener('click', () => {
+          selectedTag = active ? null : key;
+          renderTagBar();
+          renderList();
+        });
+        return btn;
+      });
+      tagBar.replaceChildren(allBtn, ...tagBtns);
+    };
+
     const renderList = () => {
       const q = searchInput.value.trim().toLowerCase();
       const linkedMap = new Map(note.papers.map((p) => [p.slug, p]));
       const matched = libraryPapers.filter((p) => {
+        if (selectedTag && !(p.tags ?? []).some((t) => t.toLowerCase() === selectedTag)) {
+          return false;
+        }
         if (!q) return true;
-        const hay = [p.title, ...(p.authors ?? []), p.affiliation ?? '', p.venue ?? '', p.published ?? ''].join(' ').toLowerCase();
+        const hay = [p.title, ...(p.authors ?? []), ...(p.tags ?? []), p.affiliation ?? '', p.venue ?? '', p.published ?? '']
+          .join(' ')
+          .toLowerCase();
         return hay.includes(q);
       });
 
@@ -614,7 +670,7 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
         listEl.replaceChildren(
           el('div', {
             className: 'paper-link-empty',
-            textContent: libraryPapers.length ? 'No papers match your search.' : 'Add papers in the Papers tab first.',
+            textContent: libraryPapers.length ? 'No papers match your filter.' : 'Add papers in the Papers tab first.',
           }),
         );
         return;
@@ -627,6 +683,27 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
           if (p.authors?.length) metaParts.push(p.authors.length > 3 ? `${p.authors[0]} et al.` : p.authors.join(', '));
           if (p.venue) metaParts.push(p.venue);
           if (p.published) metaParts.push(p.published.slice(0, 4));
+
+          const rowTags = p.tags?.length
+            ? el(
+                'span',
+                { className: 'paper-picker-row-tags' },
+                ...p.tags.map((t) => {
+                  const chip = el('span', {
+                    className: `paper-picker-row-tag${selectedTag === t.toLowerCase() ? ' active' : ''}`,
+                    textContent: `#${t}`,
+                  });
+                  chip.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const key = t.toLowerCase();
+                    selectedTag = selectedTag === key ? null : key;
+                    renderTagBar();
+                    renderList();
+                  });
+                  return chip;
+                }),
+              )
+            : null;
 
           const status = linked
             ? (() => {
@@ -644,6 +721,7 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
               { className: 'paper-picker-info' },
               el('span', { className: 'paper-picker-title', textContent: p.title }),
               ...(metaParts.length ? [el('span', { className: 'paper-picker-meta', textContent: metaParts.join(' · ') })] : []),
+              ...(rowTags ? [rowTags] : []),
             ),
             status,
           );
@@ -680,12 +758,13 @@ export async function showNoteView(main: HTMLElement, crumb: HTMLElement, slug: 
       'div',
       { className: 'clip-modal paper-picker-modal', role: 'dialog' },
       el('div', { className: 'clip-modal-head' }, el('h3', { textContent: 'Link papers to this note' }), closeBtn),
-      el('div', { className: 'clip-modal-bar' }, searchInput),
+      el('div', { className: 'clip-modal-bar paper-picker-bar' }, searchInput, tagBar),
       listEl,
       el('div', { className: 'clip-modal-foot' }, countEl, doneBtn),
     );
     backdrop.append(modal);
     document.body.append(backdrop);
+    renderTagBar();
     renderList();
     searchInput.focus();
   }
